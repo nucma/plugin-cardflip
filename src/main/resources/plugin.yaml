@@ -1,0 +1,18 @@
+apiVersion: plugin.halo.run/v1alpha1
+kind: Plugin
+metadata:
+  name: PluginCardFlip
+spec:
+  version: 1.0.0
+  requires: ">=2.27.0"
+  author:
+    name: nucma
+    website: https://nucma.cn
+  logo: logo.svg
+  displayName: "cardflip"
+  description: "cardflip 抽卡翻信互动页：卡包半圆陈列、单抽翻牌。数据只读来自 PluginGoodnight 的晚安信与交换晚安，不修改其任何数据。"
+  license:
+    - name: "GPL-3.0"
+  enabled: true
+  settingName: plugin-cardflip-settings
+  configMapName: plugin-cardflip-configmap
