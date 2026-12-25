@@ -1,7 +1,8 @@
 import { PACK_BRAND, PACK_THEMES, RARITY_META, MASCOT_CONFIG, CARD_POOL, PACKS, deviceId, loadDrawState, recordDraw } from './cards-config.js';
 import { CARD_PALETTE_POOL } from './goodnight-content.js';
 import { createSoundController } from './sound.js';
-import { injectSiteHeader } from './site-header.js';
+// 全站 header 改由主题模板渲染（page_cardflip.html 套 modules/layout），
+// 插件不再注入 header、不再自带 header 样式 —— 与 goodnight 的做法一致。
 
 const CARD_BY_ID = new Map(CARD_POOL.map((c) => [c.id, c]));
 // 已解锁数：只统计当前卡池内的 id
@@ -21,12 +22,19 @@ const packFan = document.getElementById('packFan');
 const fanCaption = document.getElementById('fanCaption');
 const fanPrevBtn = document.getElementById('fanPrev');
 const fanNextBtn = document.getElementById('fanNext');
-const FAN_COUNT = 22; // 半圆弧上循环叠放的卡包数（4 种 × 5 轮 + 2，密度加大后相邻明显互相压叠）
+const FAN_COUNT_DESKTOP = 22; // 桌面端半圆弧上的卡包数
+const FAN_COUNT_NARROW = 34; // 手机端卡包数：窄屏要更密才铺得出「两端出屏的大扇子」
 let fanOffset = 0; // 阵列滚动偏移（单位：张）
 let fanTarget = 0; // 目标偏移，便于平滑吸附
 let fanItems = [];
-let fanIntroT = 1; // 首屏入场进度：0 = 卡包还堆在弧线最左端，1 = 各就各位（摆转盘从左往右沿弧线扫入）
+let fanIntroT = 1; // 首屏入场进度：0 = 卡包还没亮起，1 = 全部就位
 let fanIntroRaf = 0;
+let fanRevealT = 1; // 入场淡入进度（按槽位从左到右依次亮起）
+let fanHoverId = ''; // 当前被指向的卡包 id（抽出动效）
+const fanHoverPull = new Map(); // 每张卡包的抽出进度 0~1（做缓动过渡）
+let fanAutoRotate = true; // 首屏卡包常驻自转（转盘感）
+let fanHoverStop = false; // 鼠标悬停在卡包上时暂停自转
+let fanRotateRaf = 0;
 
 const $ = (sel) => document.querySelector(sel);
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
@@ -187,12 +195,25 @@ async function refreshDrawState() {
   return s;
 }
 
+/**
+ * 设置底部按钮文案：按钮里带了图标（.dock-btn-icon），文案挂在 .dock-btn-label 上，
+ * 直接写 btn.textContent 会把图标一起抹掉。
+ */
+function setDockLabel(btn, text) {
+  const label = btn.querySelector('.dock-btn-label');
+  if (label) {
+    label.textContent = text;
+  } else {
+    btn.textContent = text;
+  }
+}
+
 /** 把 copyTexts 文案应用到 DOM（静态元素一次性填；动态文案在各自赋值点读 copyTexts）。 */
 function applyCopyTexts() {
   if (zoomHint) zoomHint.textContent = copyTexts.hintZoom;
-  if (flipAllBtn) flipAllBtn.textContent = copyTexts.btnFlip;
-  if (againBtn) againBtn.textContent = copyTexts.btnCollect;
-  if (backToGalleryBtn) backToGalleryBtn.textContent = copyTexts.btnBack;
+  if (flipAllBtn) setDockLabel(flipAllBtn, copyTexts.btnFlip);
+  if (againBtn) setDockLabel(againBtn, copyTexts.btnCollect);
+  if (backToGalleryBtn) setDockLabel(backToGalleryBtn, copyTexts.btnBack);
   if (editionTag) editionTag.textContent = copyTexts.packTag;
   if (tearLabel) tearLabel.textContent = copyTexts.tearHint;
 }
@@ -249,11 +270,19 @@ function buildStaticPackImage() {
   return img;
 }
 
+/** 按视口决定卡包数量（手机端更密，桌面端保持原样） */
+function fanCount() {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  return vw <= 520 || vh > vw * 1.15 ? FAN_COUNT_NARROW : FAN_COUNT_DESKTOP;
+}
+
 function renderPackGallery() {
   if (!packGrid) return;
   packGrid.replaceChildren();
   fanItems = [];
-  for (let i = 0; i < FAN_COUNT; i += 1) {
+  const total = fanCount();
+  for (let i = 0; i < total; i += 1) {
     const pack = PACKS[i % PACKS.length];
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -275,7 +304,8 @@ function renderPackGallery() {
       selectPack(pack, btn);
     });
     packGrid.append(btn);
-    fanItems.push({ btn, pack });
+    // uid 用索引（pack.id 在 22 个槽位里会重复，不能当唯一键）
+    fanItems.push({ btn, pack, uid: `fan-${i}` });
   }
   layoutFan();
   renderGalleryProgress();
@@ -288,11 +318,14 @@ function layoutFan() {
   const first = fanItems[0].btn;
   const itemW = first.offsetWidth || 118;
   const itemH = first.offsetHeight || Math.round(itemW * 1.449);
-  // 上下留白随意：陈列台已无标题/底栏，弧顶整排压到屏幕中下部，上方留出大片空夜空
-  const topLimit = h * 0.55; // 弧顶卡包中心落在扇面高度 55% 处（约屏幕 58% 高）
+  // 竖屏（手机）单独一套几何：底部居中的大扇形拱 —— 拱顶约屏高 62%，
+  // 两端大幅伸出屏幕外（用户参考图：一个大扇子摊在屏幕底部，两端出屏）
+  const isNarrow = vw <= 520 || (window.innerHeight > window.innerWidth * 1.15);
+  const topLimit = h * (isNarrow ? 0.62 : 0.55);
   const bottomCenter = h + itemH * 0.32; // 两端卡包中心落到容器底边之下，从屏幕底边自然升起/出屏
   const hEff = bottomCenter - topLimit;
-  const halfSpan = vw / 2 + itemW * 0.38; // 两端略出屏幕左右边界
+  // 手机端两端大幅出屏（halfSpan 拉到 1.25 屏宽）⇒ 弧更陡更宽、像一把摊满屏幕的扇子
+  const halfSpan = isNarrow ? vw * 1.25 : vw / 2 + itemW * 0.38;
 
   // 解几何：两端落在底边 (y=bottomCenter) 且横向铺到 halfSpan，弧顶刚好不低于 topLimit
   const rFull = (halfSpan * halfSpan + hEff * hEff) / (2 * Math.max(1, hEff));
@@ -308,49 +341,107 @@ function layoutFan() {
     thetaMax = thetaFull;
     R = rFull;
   }
-  const cy = topLimit + R; // 圆心：弧顶中心恒定落在 topLimit（窄屏被限角时也不上飘/不下沉）
+  const cy = topLimit + R; // 圆心：弧顶中心恒定落在 topLimit（窄屏被限角时也不上飘/下沉）
 
-  fanItems.forEach(({ btn }, i) => {
-    // 循环取最近的等效位置，实现首尾无缝衔接
-    let p = (i - fanOffset) % FAN_COUNT;
-    if (p > FAN_COUNT / 2) p -= FAN_COUNT;
-    if (p < -FAN_COUNT / 2) p += FAN_COUNT;
-    const thetaTarget = (p / (FAN_COUNT / 2)) * thetaMax;
-    // 首屏摆转盘入场：所有卡包从弧线最左端（-thetaMax）沿弧线向右扫到各自位置
-    // fanIntroT<1 时逐帧插值，天然呈现「从左往右 + 圆弧弧度」；就位后 fanIntroT=1 不再影响
-    const introK = fanIntroT >= 1 ? 1 : easeOutCubic(clamp(fanIntroT - i * 0.016, 0, 1));
-    const thetaStart = -thetaMax;
-    const theta = thetaStart + (thetaTarget - thetaStart) * introK;
-    const x = vw / 2 + R * Math.sin(theta);
-    const y = cy - R * Math.cos(theta);
+  // 弧上取点：u 为「归一化弧位」(-1 = 弧左端, 0 = 弧顶, 1 = 弧右端)。
+  // u 超出 [-1,1] 时沿该端点的切线方向直线延伸（像一排牌从弧外侧被抽出来）。
+  const arcPoint = (u) => {
+    const t = clamp(u, -1, 1);
+    const th = t * thetaMax;
+    let x = vw / 2 + R * Math.sin(th);
+    let y = cy - R * Math.cos(th);
+    const over = (u - t) * R * thetaMax; // 超出部分的弧长
+    if (over !== 0) {
+      x += Math.cos(th) * over;
+      y += Math.sin(th) * over;
+    }
+    return { x, y, th };
+  };
+
+  // 卡包尺寸沿用 CSS 的 --fan-w（弧长间距与卡包宽度的关系已由几何自然保证：
+  // 22 张卡铺满 156° 弧，相邻中心距远小于卡包宽 ⇒ 整排天然重叠、边缘相接）
+  const packW = itemW;
+  const packH = itemH;
+
+  // 弧位 p：每张卡在弧线上的位置（取模回绕）。
+  // 卡包外观完全一致 ⇒ 从弧线一端退出、另一端进入时视觉无缝，整排始终是「一直接上」的完整扇面
+  const total = fanItems.length || fanCount();
+  const slotP = new Array(total);
+  for (let i = 0; i < total; i += 1) {
+    let p = (i - fanOffset) % total;
+    if (p > total / 2) p -= total;
+    if (p < -total / 2) p += total;
+    slotP[i] = p;
+  }
+  // 叠压名次 = 视觉上「从左到右」的次序 ⇒ 相邻卡包恒定「右侧压左侧」，整排叠压关系连续一致，
+  // 不会出现某一张突然跳到最前 / 翘起。
+  // 名次只在「卡包换圈」那一帧变化（换圈瞬间该卡已换到弧线另一端），自转逐帧不变 ⇒ 不闪烁。
+  const rankOf = new Array(total);
+  {
+    const order = fanItems.map((_, i) => i).sort((a, b) => slotP[a] - slotP[b]);
+    for (let r = 0; r < order.length; r += 1) rankOf[order[r]] = r;
+  }
+
+  fanItems.forEach((item, i) => {
+    const { btn, uid } = item;
+    item.rank = rankOf[i]; // 叠压名次（越大越靠上），供悬停拾取用
+    const p = slotP[i];
+    // 入场：整排卡包沿圆弧从左往右**逐张轮进来** —— 起始时弧线是「空的」，
+    // 卡包按视觉顺序（从左到右）依次从自己位置的左侧外滑入就位，
+    // 全部就位后转入常驻自转循环。（不做淡入/淡出，只做位置运动）
+    const uTarget = p / (total / 2);
+    // 每张的入场进度：按视觉名次依次延迟 ⇒ 左边先到
+    const myRank = rankOf[i]; // 0 = 最左
+    const slotDelay = (myRank / Math.max(1, total - 1)) * 0.62; // 依次错开
+    const myK = clamp((fanRevealT - slotDelay) / 0.38, 0, 1);
+    const enterK = fanRevealT >= 1 ? 1 : fanRevealT;
+    // 未入场：停在自己位置左侧外（屏幕外），且不可见 ⇒ 初始弧线是空的
+    const uFrom = uTarget - 0.62;
+    const uNow = uFrom + (uTarget - uFrom) * myK;
+    const pt = arcPoint(uNow);
+    const x = pt.x;
+    const y = pt.y;
+    const theta = pt.th;
+    // 鼠标指向的卡包：沿弧线外法线方向抽出（往外抬 + 放大），像从一排里抽出一张
+    // （只改位移与缩放，不提层 ⇒ 抽出的卡不会从整排里"跳"出来压住邻居）
+    const pull = fanHoverPull.get(uid) || 0;
+    const nx = Math.sin(theta); // 弧线外法线（水平分量）
+    const ny = -Math.cos(theta); // 弧线外法线（垂直分量）
+    const out = pull * packH * 0.42;
     btn.style.transform =
-      `translate3d(${(x - itemW / 2).toFixed(1)}px, ${(y - itemH / 2).toFixed(1)}px, 0) ` +
-      `rotate(${((theta * 180) / Math.PI).toFixed(2)}deg)`;
-    // 入场淡入：越靠右（越晚摆到）越晚显现；就位后全显
-    btn.style.opacity = introK >= 1 ? '1' : String(clamp(introK * 1.4, 0, 1));
-    // 越靠屏幕两端越靠后叠压，静止时所有卡包外观完全一致（无选中高亮）
-    btn.style.zIndex = String(Math.round(100 - Math.abs(p) * 4));
-    btn.style.visibility = Math.abs(p) > FAN_COUNT / 2 + 0.6 ? 'hidden' : '';
+      `translate3d(${(x - packW / 2 + nx * out).toFixed(1)}px, ${(y - packH / 2 + ny * out).toFixed(1)}px, 0) ` +
+      `rotate(${((theta * 180) / Math.PI).toFixed(2)}deg) scale(${(1 + pull * 0.1).toFixed(3)})`;
+    btn.style.opacity = '1';
+    // 层级：按视觉名次递增（右侧压左侧）⇒ 整排叠压关系恒定、连续一致；
+    // 正在滑入的卡包临时提层，保证它从邻居后面"抽"出来时不被盖住
+    const z = myK <= 0 ? 0 : (myK < 1 ? 100 + rankOf[i] : 10 + rankOf[i]);
+    if (btn.__z !== z) { btn.style.zIndex = String(z); btn.__z = z; }
+    // 还没开始滑入的卡包不可见（⇒ 弧线初始是空的）
+    btn.style.visibility = myK > 0 ? '' : 'hidden';
   });
 }
 
-// 首屏卡包阵列摆转盘入场：从弧线左端沿弧线向右依次扫入（一次性，之后 fanIntroT 恒为 1）
+// 首屏卡包阵列摆转盘入场：卡包沿弧线自左向右**逐张轮进来**。
+// 起始时弧线是空的，随后按视觉顺序从左到右依次滑入就位，全部就位后转入常驻自转循环。
 function playFanIntro() {
   cancelAnimationFrame(fanIntroRaf);
   if (prefersReducedMotion) {
-    fanIntroT = 1;
+    fanRevealT = 1;
     layoutFan();
     return;
   }
-  fanIntroT = 0;
+  fanRevealT = 0;
   const t0 = performance.now();
-  const dur = 760; // 全程约 0.76s，节奏从容
+  const dur = 1500; // 整排轮入约 1.5s（每张错开 0.62 比例 + 单张滑入 0.38 比例）
   const step = (now) => {
     const k = clamp((now - t0) / dur, 0, 1);
-    fanIntroT = k;
+    fanRevealT = k;
     layoutFan();
     if (k < 1) fanIntroRaf = requestAnimationFrame(step);
-    else fanIntroT = 1;
+    else {
+      fanRevealT = 1;
+      layoutFan();
+    }
   };
   fanIntroRaf = requestAnimationFrame(step);
 }
@@ -380,6 +471,74 @@ function stepFan(dir) {
   animateFanTo(Math.round(fanTarget) + dir);
 }
 
+/* ---------- 首屏卡包常驻自转（转盘感） ----------
+   整排卡包沿弧线同步流动（像素级横向滑行 + 槽位循环），保持等间距不散架；
+   鼠标悬停在卡包上时暂停自转，用户拖动时由拖动接管。 */
+const FAN_ROTATE_SPEED = 1.1; // 每秒推进槽位数（很慢，像转盘在轻轻转）
+function startFanRotate() {
+  cancelAnimationFrame(fanRotateRaf);
+  if (prefersReducedMotion) return;
+  let last = performance.now();
+  const step = (now) => {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    const galleryOpen = packGallery && !packGallery.hidden;
+    // 指针落在任一卡包上 ⇒ 暂停自转（用户想点/看某一张时让它定住，且不会抖动），
+    // 同时记录是哪一张 ⇒ 它做「抽出」动效
+    // ⚠️ 触摸设备不做悬浮抽出：手指按住会同时触发 pointerenter，与左右拖动互相打架
+    let hovered = null;
+    const canHover = !pointer.isTouch && !isCoarsePointer;
+    if (galleryOpen && canHover && pointer.inside && fanItems.length) {
+      // 在所有压住指针的卡包里挑「叠压名次最大」的那张 = 视觉上最靠上的那张
+      // （层级现在按视觉名次给，不能再按 DOM 序取最后一张）
+      let best = null;
+      for (const item of fanItems) {
+        const { btn, uid } = item;
+        const r = btn.getBoundingClientRect();
+        if (
+          pointer.x >= r.left && pointer.x <= r.right &&
+          pointer.y >= r.top && pointer.y <= r.bottom
+        ) {
+          if (!best || item.rank > best.rank) best = { uid, rank: item.rank };
+        }
+      }
+      hovered = best;
+    }
+    fanHoverId = hovered ? hovered.uid : '';
+    fanHoverStop = Boolean(hovered);
+
+    // 抽出进度缓动：被指向的卡包伸出，其余收回
+    let pullChanged = false;
+    for (const { uid } of fanItems) {
+      const cur = fanHoverPull.get(uid) || 0;
+      const target = uid === fanHoverId ? 1 : 0;
+      if (Math.abs(cur - target) < 0.002) {
+        if (cur !== target) { fanHoverPull.set(uid, target); pullChanged = true; }
+        continue;
+      }
+      const next = cur + (target - cur) * clamp(dt * 11, 0, 1); // 约 90ms 到位
+      fanHoverPull.set(uid, next);
+      pullChanged = true;
+    }
+
+    if (galleryOpen && fanAutoRotate && !fanHoverStop && !fanDrag && fanRevealT >= 1) {
+      // 槽位连续推进：整排卡包沿弧线平滑滑动（p 连续变化 ⇒ 等间距、不分块、不跳变）
+      // 方向与入场一致（自左向右）：fanOffset 递减 ⇒ p 增大 ⇒ theta 增大 ⇒ x 增大
+      fanOffset -= FAN_ROTATE_SPEED * dt;
+      fanTarget = fanOffset;
+      layoutFan();
+    } else if (pullChanged) {
+      layoutFan(); // 抽出/收回动画需要逐帧更新
+    }
+    fanRotateRaf = requestAnimationFrame(step);
+  };
+  fanRotateRaf = requestAnimationFrame(step);
+}
+function stopFanRotate() {
+  cancelAnimationFrame(fanRotateRaf);
+  fanRotateRaf = 0;
+}
+
 function renderGalleryProgress() {
   if (!packGrid) return;
   if (galleryTotal) {
@@ -400,13 +559,18 @@ function updateDrawLimitUi() {
   renderGalleryProgress();
 }
 
-function showPackGallery() {
+function showPackGallery({ withIntro = false } = {}) {
   if (!packGallery) return;
   packGallery.classList.remove('pack-gallery--fading');
   pullBanner.hidden = true;
   packGallery.hidden = false;
   document.body.classList.add('gallery-open');
   pauseStageLoop();
+  startFanRotate();
+  if (withIntro) {
+    // 返回陈列台：重播摆转盘入场动画（与首屏一致）
+    playFanIntro();
+  }
 }
 
 function hidePackGallery() {
@@ -529,6 +693,9 @@ function selectPack(pack, sourceBtn) {
     return;
   }
   activePack = pack;
+  // 归一化槽位偏移（自转/拖动会让它持续增长，这里折回最近的整槽位，保持数值稳定）
+  fanOffset = Math.round(fanOffset);
+  fanTarget = fanOffset;
   if (sourceBtn && !prefersReducedMotion && !flyBusy) {
     flyPackToStage(sourceBtn, pack);
     return;
@@ -540,7 +707,7 @@ function selectPack(pack, sourceBtn) {
 
 function returnToGallery() {
   resetStageCards();
-  showPackGallery();
+  showPackGallery({ withIntro: true });
   layoutFan();
   renderGalleryProgress();
 }
@@ -575,8 +742,9 @@ function onFanPointerMove(e) {
   if (!fanDrag.moved) return;
   const itemW = fanItems[0]?.btn.offsetWidth || 118;
   const perItem = Math.max(56, itemW * 0.82);
-  fanTarget = fanDrag.startTarget - dx / perItem;
-  fanOffset = fanTarget;
+  // 左右拖 = 沿弧线推整排：只改槽位偏移（p 变化 ⇒ 卡包沿弧线换位，等间距）
+  fanOffset = fanDrag.startOffset - dx / perItem;
+  fanTarget = fanOffset;
   layoutFan();
 }
 function onFanPointerEnd(e) {
@@ -588,14 +756,15 @@ function onFanPointerEnd(e) {
   window.removeEventListener('pointercancel', onFanPointerEnd);
   if (moved) {
     fanDragMoved = true;
-    animateFanTo(Math.round(fanTarget));
+    // 归位到整数槽位（转盘停稳），随后自转从新位置继续
+    animateFanTo(Math.round(fanOffset));
     setTimeout(() => { fanDragMoved = false; }, 80);
   }
 }
 if (packGrid) {
   packGrid.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
-    fanDrag = { id: e.pointerId, x: e.clientX, startTarget: fanTarget, moved: false };
+    fanDrag = { id: e.pointerId, x: e.clientX, startOffset: fanOffset, moved: false };
     fanDragMoved = false;
     // 不用 setPointerCapture，避免 click 落到容器导致点卡包失效
     window.addEventListener('pointermove', onFanPointerMove);
@@ -1587,6 +1756,17 @@ function computeFanSlot(cardObj) {
   const vh = window.innerHeight;
 
   if (vh > vw * 1.15) {
+    // 单卡（单抽模式）：居中放大，占屏宽约 82%，不再用多卡网格的左上角位
+    if (total <= 1) {
+      const targetW = Math.min((vw - 28) / 0.82, (vh - 250) / 1.4, baseW);
+      return {
+        x: 0,
+        y: -vh * 0.06,
+        z: 40,
+        rz: 0,
+        s: targetW / baseW,
+      };
+    }
     const targetW = Math.min((vw - 34) / 2, (vh - 170) / 2.72 / 1.4, baseW);
     const grid = [
       [-1, -1, -4],
@@ -1629,10 +1809,10 @@ function updateDockButtons() {
   const unrevealed = cards.filter((c) => !c.revealed);
   const allRevealed = unrevealed.length === 0;
   flipAllBtn.hidden = allRevealed;
-  if (!allRevealed) flipAllBtn.textContent = copyTexts.btnFlip;
+  if (!allRevealed) setDockLabel(flipAllBtn, copyTexts.btnFlip);
   againBtn.hidden = !allRevealed;
   if (allRevealed) {
-    againBtn.textContent = copyTexts.btnCollect;
+    setDockLabel(againBtn, copyTexts.btnCollect);
     againBtn.classList.remove('secondary');
     againBtn.classList.add('primary');
   }
@@ -1917,7 +2097,9 @@ function spawnShowcaseCard(def, foilLabel = null) {
   el.innerHTML = buildCardMarkup(def, { foilVariant });
   applyGoodnightText(el, def);
   el.style.zIndex = '45';
-  scene.append(el);
+  // 挂在 body 上：陈列台状态下 .stage 整体 visibility:hidden，挂到 scene 会看不见
+  el.classList.add('showcase-card');
+  document.body.append(el);
 
   showcaseCard = {
     el,
@@ -1932,6 +2114,9 @@ function spawnShowcaseCard(def, foilLabel = null) {
   showcaseCard.pose.ry.to = 0;
   showcaseCard.pose.s.to = Math.min(1.42, (window.innerWidth * 0.86) / (packWidth * 0.84));
 
+  // 陈列台状态下主循环是暂停的（首页零逐帧开销），但检视卡要靠 tick 更新 3D 姿态 ⇒ 临时恢复
+  resumeStageLoop();
+
   el.addEventListener('click', (e) => {
     e.stopPropagation();
     // 全文滚动区内的点击不关闭检视，避免阅读长信时误触
@@ -1945,6 +2130,95 @@ function dismissShowcaseCard() {
   if (!showcaseCard) return;
   showcaseCard.el.remove();
   showcaseCard = null;
+  // 检视卡关闭后，若仍在陈列台（首页）则把主循环重新暂停，恢复零逐帧开销
+  if (document.body.classList.contains('gallery-open')) pauseStageLoop();
+}
+
+/* ---------- 图鉴点卡 → 跳到拆包台单卡检视 ----------
+   需求：点卡册里的已解锁卡片 ⇒ 关闭卡册、切到拆包台、把该卡铺在拆卡台上展示完整卡面
+   （可滚动读全文、可点开放大），但不执行拆包流程（不播撕开动画、不进 idle→tear）。 */
+function showCardOnStage(def) {
+  dismissShowcaseCard();
+  resetStageCards(); // 清场：旧卡、旧按钮
+  hidePackGallery(); // 离开陈列台（移除 body.gallery-open ⇒ #stage 可见）+ 恢复主循环
+
+  const foilVariant = GOD_FOIL; // 检视卡与拆包出卡统一欧皇卡面
+  const el = document.createElement('div');
+  el.className = 'card rarity-secret variant-prism settled revealed front-visible';
+  const pal = paletteForCard(def); // 沿用该卡本次加载随机到的那套配色
+  el.style.setProperty('--card-frame-bg', pal.frameBg);
+  el.style.setProperty('--card-plaque-bg', pal.plaqueBg || 'rgba(20, 20, 28, 0.92)');
+  el.style.setProperty('--card-edge-color', pal.edgeColor);
+  el.style.setProperty('--card-text-color', pal.textColor);
+  el.style.setProperty('--card-window-bg', pal.windowBg);
+  el.style.setProperty('--aura-color', GOD_AURA);
+  el.innerHTML = buildCardMarkup(def, { foilVariant });
+  applyGoodnightText(el, def);
+  el.setAttribute('role', 'button');
+  el.setAttribute('aria-label', `${def.name}，点击可放大检视。`);
+  el.tabIndex = 0;
+
+  const cardObj = {
+    el,
+    def,
+    foilVariant,
+    idx: 0,
+    slot: 0,
+    faceEl: el.querySelector('.card-face'),
+    newBadgeEl: el.querySelector('.new-badge'),
+    eyes: [...el.querySelectorAll('.rig-eye')],
+    nextBlink: clockSec + rand(0.8, 3.2),
+    phase: 'fanned',
+    revealed: true,
+    frontShown: true,
+    flippedAt: -10,
+    autoFlipScheduled: false,
+    hovered: false,
+    wasHovered: false,
+    kbFocused: false,
+    hx: 0.5,
+    hy: 0.5,
+    touchHoldUntil: 0,
+    flip: new SpringValue(0, 0.46, 0.24),
+    pose: createSpringGroup({ x: 0, y: 0, z: 0, rx: 0, ry: 0, rz: 0, s: 1 }, 0.5, 0.22),
+  };
+
+  el.addEventListener('click', (e) => {
+    e.stopPropagation();
+    // 全文滚动区内的点击不放大，避免阅读长信时误触
+    if (e.target.closest('.gn-body')) return;
+    sound.call('click');
+    zoomedCard = zoomedCard === cardObj ? null : cardObj;
+    if (zoomedCard && zoomHint) {
+      zoomHintDismissed = true;
+      zoomHint.hidden = true;
+    }
+  });
+
+  cards = [cardObj];
+  scene.classList.add('flat'); // 舞台进入平面透视，和拆包后卡牌铺在台面上同一套 3D 姿态
+  scene.append(el);
+  cardObj.fan = computeFanSlot(cardObj);
+  for (const [k, val] of Object.entries(cardObj.fan)) {
+    cardObj.pose[k].x = cardObj.pose[k].to = val;
+  }
+  el.style.zIndex = '10';
+
+  // 拆包台形态：卡包本体不参与、不播撕开动画，只留这一张可读可放大的信卡
+  stageState = 'spread';
+  pack.style.visibility = 'hidden';
+  jetAnchor.style.visibility = 'hidden';
+  pullBanner.hidden = true;
+  zoomHintDismissed = false;
+  if (zoomHint) zoomHint.hidden = false;
+  gestureHint.textContent = '';
+  gestureHint.classList.add('hidden');
+  flipAllBtn.hidden = true;
+  againBtn.hidden = true;
+  if (backToGalleryBtn) backToGalleryBtn.hidden = false;
+  if (controlConsole) controlConsole.hidden = false;
+
+  resumeStageLoop(); // 拆包台视图下主循环必须跑（3D 姿态逐帧更新）
 }
 
 function renderBinderGrid() {
@@ -1970,10 +2244,11 @@ function renderBinderGrid() {
 
     const art = document.createElement('div');
     art.className = 'binder-art';
-    if (unlocked && rec.foils?.length) {
+    if (unlocked) {
       const foil = document.createElement('span');
       foil.className = 'binder-foil-pill';
-      foil.textContent = rec.foils[0];
+      // 顶部金色胶囊：统一显示「2027晚安计划」（取后台可配的横幅主标文案）
+      foil.textContent = copyTexts.bannerKicker;
       art.append(foil);
     }
     if (unlocked) {
@@ -1996,7 +2271,8 @@ function renderBinderGrid() {
     const sub = document.createElement('div');
     sub.className = 'binder-meta-sub';
     const serial = document.createElement('span');
-    serial.textContent = `NO. ${def.serial}`;
+    // 底部不再显示编号，改为显示校墙（来源）
+    serial.textContent = unlocked ? (def.wall || def.school || '晚安计划') : '';
     sub.append(serial); // 不再显示稀有度标记
     plaque.append(name, sub);
     btn.append(plaque);
@@ -2041,7 +2317,6 @@ binderGrid.addEventListener('click', (e) => {
   if (!slotBtn) return;
   const def = CARD_POOL.find((c) => c.id === slotBtn.dataset.cardId);
   if (!def) return;
-  const rec = binderState.owned[def.id];
   sound.call('click');
   closeBinder();
 
@@ -2049,7 +2324,8 @@ binderGrid.addEventListener('click', (e) => {
   if (onStage) {
     zoomedCard = onStage;
   } else {
-    spawnShowcaseCard(def, rec?.foils?.[0] || null);
+    // 跳到拆包台展示该卡（不拆包、不播撕开动画）
+    showCardOnStage(def);
   }
 });
 
@@ -2183,6 +2459,12 @@ function triggerPackBurst() {
       drawState.usedToday = r.usedToday;
       drawLimitExhausted = Boolean(drawState.dailyDrawLimit > 0 && drawState.remaining <= 0);
       updateDrawLimitUi();
+    } else if (r && r.reason === 'quota_exhausted') {
+      // 额度已用尽：拉一次最新状态，让卡包置灰
+      refreshDrawState();
+    } else if (drawState && drawState.dailyDrawLimit > 0 && pullBanner.hidden) {
+      // 上报失败（403/500/网络）：别让用户以为额度已扣 —— 提示一次
+      showPullBanner('提示', '抽卡记录上报失败，今日额度可能不会扣减', 3200);
     }
   });
 
@@ -2352,7 +2634,10 @@ grabZone.addEventListener('click', (e) => {
   autoCompleteTear(tearState.p.to ? 0.18 : 0.52);
 });
 
-window.addEventListener('click', () => {
+window.addEventListener('click', (e) => {
+  // 图鉴弹窗里点开的检视卡：事件会继续冒泡到 window，
+  // 若此处无条件关闭会把刚生成的检视卡立刻移除 ⇒ 这里跳过由图鉴触发的点击
+  if (e.target.closest && e.target.closest('#binderGrid, #binderModal')) return;
   if (showcaseCard) dismissShowcaseCard();
   if (zoomedCard) zoomedCard = null;
 });
@@ -2448,13 +2733,14 @@ window.addEventListener('keydown', (e) => {
   e.preventDefault();
 });
 
-/* 收下卡片：卡片平滑飞向右上角卡包（晚安信册），收纳完成后自动打开右上角卡包 */
+/* 收下卡片：右上角「晚安信册」胶囊先浮现 → 卡片飞向它被收纳 → 再打开收纳台 */
 function collectCardToBinder(cardObj) {
   if (!cardObj || collectingCard) return;
   const finish = () => {
     collectingCard = null;
+    document.body.classList.remove('collecting');
     resetStageCards();
-    showPackGallery();
+    showPackGallery({ withIntro: true });
     layoutFan();
     renderGalleryProgress();
     openBinder();
@@ -2464,23 +2750,35 @@ function collectCardToBinder(cardObj) {
   cardObj.collecting = true;
   pullBanner.hidden = true;
   if (controlConsole) controlConsole.hidden = true;
+
+  // 1) 右上角胶囊先浮现（拆包页原本隐藏了整条 top-bar，这里临时显示并等它淡入完成）
+  document.body.classList.add('collecting');
   const el = cardObj.el;
-  const target = binderBtn.getBoundingClientRect();
-  // 卡片是 left:50%/top:50% 绝对定位，transform 的 translate 以 stage 中心为原点；
-  // 目标必须换算成「binderBtn 中心相对 stage 中心」的偏移，否则卡片会飞向错误方向
-  const stageRect = stageEl.getBoundingClientRect();
-  const tx = target.left + target.width / 2 - (stageRect.left + stageRect.width / 2);
-  const ty = target.top + target.height / 2 - (stageRect.top + stageRect.height / 2);
-  el.style.zIndex = '90';
-  el.classList.add('is-collecting');
-  void el.offsetWidth;
-  el.style.transform = `translate3d(${tx}px, ${ty}px, 0px) rotateZ(0deg) rotateX(0deg) rotateY(0deg) scale(0.06)`;
-  window.setTimeout(() => {
-    binderBtn.classList.add('is-receiving');
-    sound.call('cardLand', 0);
-    window.setTimeout(() => binderBtn.classList.remove('is-receiving'), 480);
-  }, 540);
-  window.setTimeout(finish, 730);
+  requestAnimationFrame(() => {
+    window.setTimeout(() => {
+      if (!collectingCard) return;
+      // 2) 量胶囊真实位置后，把卡片飞过去
+      const target = binderBtn.getBoundingClientRect();
+      if (!target.width) { finish(); return; }
+      // 卡片是 left:50%/top:50% 绝对定位，transform 的 translate 以 stage 中心为原点；
+      // 目标必须换算成「binderBtn 中心相对 stage 中心」的偏移，否则卡片会飞向错误方向
+      const stageRect = stageEl.getBoundingClientRect();
+      const tx = target.left + target.width / 2 - (stageRect.left + stageRect.width / 2);
+      const ty = target.top + target.height / 2 - (stageRect.top + stageRect.height / 2);
+      el.style.zIndex = '90';
+      el.classList.add('is-collecting');
+      void el.offsetWidth;
+      el.style.transform = `translate3d(${tx}px, ${ty}px, 0px) rotateZ(0deg) rotateX(0deg) rotateY(0deg) scale(0.06)`;
+      // 3) 落位：胶囊接收动效 + 音效
+      window.setTimeout(() => {
+        binderBtn.classList.add('is-receiving');
+        sound.call('cardLand', 0);
+        window.setTimeout(() => binderBtn.classList.remove('is-receiving'), 480);
+      }, 540);
+      // 4) 收纳完成 → 打开收纳台
+      window.setTimeout(finish, 730);
+    }, 340);
+  });
 }
 
 againBtn.addEventListener('click', (e) => {
@@ -2976,13 +3274,12 @@ function tick(nowMs) {
 measureStage();
 activePack = PACKS[0];
 renderPackGallery();
+// 晚安信册按钮的无障碍文案：按实际卡池数量动态写入（不再硬编码 28 —— 8090 可能只有 1 封）
+binderBtn.setAttribute('aria-label', `晚安信册（查看已收录的晚安信，共 ${CARD_POOL.length} 封）`);
 enterFreshPack();
 showPackGallery();
 playFanIntro(); // 首屏摆转盘入场：卡包从弧线左端沿弧线向右依次扫入
 if (!stageLoopPaused) stageRaf = requestAnimationFrame(tick);
-
-// 运行时注入站点真实 header（透明叠加在深色舞台顶部；失败则保留静态兜底）
-injectSiteHeader('.site-header');
 
 // 拉取抽卡规则（每日额度 / 是否可重复）；无后端时回退默认不限
 refreshDrawState();

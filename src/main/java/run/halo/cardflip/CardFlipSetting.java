@@ -31,6 +31,13 @@ public class CardFlipSetting {
         private boolean allowDuplicates = false;
         /** 当天次数用尽后的提示文案。 */
         private String quotaExhaustedMessage = "今日抽卡次数已用完，明天再来吧。";
+        /**
+         * 抽卡翻信页地址（已停用，保留字段仅为兼容历史 ConfigMap）。
+         * <p>抽卡翻信页由主题模板「抽卡翻信」渲染的单页提供，地址固定 {@code /cardflip}；
+         * 但本字段不能从 schema 里删掉 —— Halo 把表单值写进 ConfigMap，删字段会让
+         * ConfigMap 里的历史字段反序列化失败，后台设置页整片空白（与 plugin-goodnight 同一个坑）。
+         */
+        private String pageUrl = "";
 
         public int getDailyDrawLimit() { return dailyDrawLimit; }
         public void setDailyDrawLimit(int v) { this.dailyDrawLimit = v; }
@@ -38,6 +45,8 @@ public class CardFlipSetting {
         public void setAllowDuplicates(boolean v) { this.allowDuplicates = v; }
         public String getQuotaExhaustedMessage() { return quotaExhaustedMessage; }
         public void setQuotaExhaustedMessage(String v) { this.quotaExhaustedMessage = v; }
+        public String getPageUrl() { return pageUrl; }
+        public void setPageUrl(String v) { this.pageUrl = v; }
     }
 
     /** 前台文案配置（分组 copy）。 */
@@ -85,6 +94,9 @@ public class CardFlipSetting {
                 }
                 if (cfg.getQuotaExhaustedMessage() == null || cfg.getQuotaExhaustedMessage().isBlank()) {
                     cfg.setQuotaExhaustedMessage("今日抽卡次数已用完，明天再来吧。");
+                }
+                if (cfg.getPageUrl() == null) {
+                    cfg.setPageUrl("");
                 }
                 return cfg;
             });

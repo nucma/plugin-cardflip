@@ -35,9 +35,9 @@
   --smkt-green-hover: #5b21b6;
   --smkt-green-luminous: #a78bfa;
   --focus-ring: #a78bfa;
-  --font-ui: "Inter Variable", Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  --font-display: "Noto Serif SC", "Songti SC", STSong, serif;
-  --font-mono: "Berkeley Mono", "JetBrains Mono", "Fira Code", "SFMono-Regular", Consolas, monospace;
+  --cf-font-ui: "Inter Variable", Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --cf-font-display: "Noto Serif SC", "Songti SC", STSong, serif;
+  --cf-font-mono: "Berkeley Mono", "JetBrains Mono", "Fira Code", "SFMono-Regular", Consolas, monospace;
 
   /* 默认：紫色暗色展厅 */
   --stage-bg: #0d0819;
@@ -145,7 +145,7 @@ body {
   overflow: hidden;
   background: var(--stage-bg);
   color: var(--chrome-ink);
-  font-family: var(--font-ui);
+  font-family: var(--cf-font-ui);
   -webkit-font-smoothing: antialiased;
   transition: background 0.35s var(--ease-out), color 0.25s var(--ease-out);
 }
@@ -193,6 +193,15 @@ button {
 }
 .site-header--fallback .site-header-inner {
   visibility: visible;
+}
+/* header 是运行时异步注入的：不做过渡会「突然弹出」。注入时先隐藏，下一帧淡入 */
+.site-header--fading-in {
+  opacity: 0;
+  transition: opacity 0.45s ease;
+}
+.site-header {
+  opacity: 1;
+  transition: opacity 0.45s ease;
 }
 .sh-brand {
   display: inline-flex;
@@ -326,7 +335,7 @@ html[data-studio-light="day"] .brand-wordmark-dark {
   border-radius: 999px;
   background: transparent;
   color: var(--chrome-ink);
-  font-family: var(--font-ui);
+  font-family: var(--cf-font-ui);
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.02em;
@@ -388,9 +397,11 @@ html[data-studio-light="day"] .icon-darkroom {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   max-width: calc(100vw - 28px);
-  padding: 9px 22px 11px;
+  /* 上下留白对称（原来 padding-bottom 11px + 标题行盒偏下 ⇒ 下方多出 16px 空白，胶囊看着"下面长了"；
+     修正后仍偏上 3px，再把标题的负 margin 收到 -1px 让上下基本齐平） */
+  padding: 7px 22px 7px;
   border-radius: 999px;
   background: linear-gradient(180deg, rgba(16, 22, 19, 0.94), rgba(9, 13, 11, 0.96));
   border: 1px solid rgba(236, 198, 108, 0.55);
@@ -411,18 +422,25 @@ html[data-studio-light="day"] .icon-darkroom {
 }
 
 .banner-kicker {
-  font-family: var(--font-mono);
+  font-family: var(--cf-font-mono);
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.22em;
+  line-height: 1.15;
   color: #f5ca69;
 }
 
 .banner-title {
-  font-family: var(--font-display);
+  font-family: var(--cf-font-display);
   font-size: 14.5px;
   font-weight: 600;
   letter-spacing: 0.04em;
+  /* 宋体行盒下方空白多（行盒 18px 装 14.5px 字），负 margin 把底部空隙收掉，
+     让胶囊上下留白看起来对称（原来下边比上边多 16px，胶囊"下面长了"） */
+  line-height: 1.05;
+  margin-bottom: -1px;
+  /* 主题的 --primary 是红色，本页是黑金调 ⇒ 标题用金色，不继承主题主色 */
+  color: #ffe699;
 }
 
 @keyframes banner-pop {
@@ -612,6 +630,18 @@ html[data-studio-light="day"] .stage-backdrop-light {
   will-change: transform;
 }
 
+/* 图鉴弹窗点开的放大检视卡：挂在 body 上（陈列台状态下 .stage 整体隐藏），
+   自己做居中定位 + 3D 透视 */
+.showcase-card {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  margin: calc(var(--card-h) / -2) 0 0 calc(var(--card-w) / -2);
+  transform-style: preserve-3d;
+  z-index: 45;
+  cursor: pointer;
+}
+
 .pack {
   width: var(--pack-w);
   height: var(--pack-h);
@@ -761,7 +791,7 @@ html[data-studio-light="day"] .stage-backdrop-light {
   background: repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.52) 0 4px, transparent 4px 7px);
 }
 
-/* 袋面金属内框（位于 y=20.2% 以下，避开顶部动态撕裂带） */
+/* 袋面金属内框：用户要求卡包正面不叠矩形框 ⇒ 只保留内部标签/星轨的定位，去掉边框与底色 */
 .pouch-foil-frame {
   position: absolute;
   left: 7.5%;
@@ -769,11 +799,9 @@ html[data-studio-light="day"] .stage-backdrop-light {
   top: 20.2%;
   bottom: calc(var(--crimp-h) + 2.8%);
   border-radius: calc(var(--pack-w) * 0.032);
-  border: 1px solid rgba(255, 219, 140, var(--frame-gold, 0.24));
-  box-shadow:
-    inset 0 0 0 1px rgba(0, 0, 0, 0.18),
-    inset 0 1px 0 rgba(255, 255, 255, 0.35);
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.06) 0%, transparent 26%, rgba(0, 0, 0, 0.18) 100%);
+  border: 0;
+  box-shadow: none;
+  background: none;
   pointer-events: none;
 }
 
@@ -1687,6 +1715,62 @@ html[data-studio-light="day"] .zoom-hint {
 
 /* 一体化精密底座控制台 */
 /* 拆包完毕后仅两个独立按钮，不再套外层胶囊 */
+
+/* 首屏底部：手机端呼吸灯提示（居中标语） */
+.gallery-footer {
+  position: fixed;
+  left: 50%;
+  bottom: max(10px, env(safe-area-inset-bottom, 10px));
+  translate: -50% 0;
+  /* 必须高于 .pack-gallery（z-index 22），否则会被卡包轨道整层盖住看不见 */
+  z-index: 23;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  pointer-events: none;
+}
+
+/* 拆包台/翻牌时收掉提示，避免与卡片和按钮抢位 */
+body:not(.gallery-open) .gallery-footer { opacity: 0; }
+
+/* 手机端底部中间的呼吸灯提示：点击抽取晚安卡 */
+.tap-hint {
+  display: none;
+  margin: 0;
+  align-items: center;
+  gap: 9px;
+  color: rgba(244, 242, 251, 0.82);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+}
+/* 呼吸灯在 logo 之上（容器 flex column 顺序保证）；窄屏才显示 */
+@media (max-width: 720px) {
+  body.gallery-open .tap-hint { display: flex; }
+  body.gallery-open .gesture-hint { display: none; }
+}
+.tap-hint-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ffd98a;
+  box-shadow: 0 0 0 0 rgba(255, 217, 138, 0.55);
+  animation: tap-hint-breathe 2s ease-out infinite;
+}
+.tap-hint-text { animation: tap-hint-breathe-text 2.4s ease-in-out infinite; }
+@keyframes tap-hint-breathe {
+  0% { box-shadow: 0 0 0 0 rgba(255, 217, 138, 0.55); opacity: 1; }
+  70% { box-shadow: 0 0 0 11px rgba(255, 217, 138, 0); opacity: 0.7; }
+  100% { box-shadow: 0 0 0 0 rgba(255, 217, 138, 0); opacity: 1; }
+}
+@keyframes tap-hint-breathe-text {
+  0%, 100% { opacity: 0.86; }
+  50% { opacity: 1; }
+}
+/* 手机端：显示呼吸灯提示，隐藏桌面用的手势提示（规则见上方媒体查询） */
 .console-dock {
   pointer-events: auto;
   display: flex;
@@ -1831,24 +1915,39 @@ html[data-studio-light="day"] .pity-meter.pity-ready .console-val {
   padding: 0;
 }
 
+/* 底部按钮：与站内「成员工作证」页的按钮（member-badge-back / member-badge-save）同一套样式与尺寸
+   实测对齐项：高 42px、999px 胶囊、白字 13.12px(0.82rem)/700、字距 0.04em、
+   16px 描边图标 + 8px 间距、字体走主题正文字体（inherit，不再是 Inter）、
+   次要按钮 padding 0 18px 0 14px、主按钮 0 20px 0 16px */
 .dock-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   white-space: nowrap;
   -webkit-tap-highlight-color: transparent;
-  height: 38px;
-  padding: 0 18px;
+  height: 42px;
+  padding: 0 20px 0 16px;
   border-radius: 999px;
-  font-family: var(--font-ui);
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif);
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
   cursor: pointer;
-  transition: scale 0.16s var(--ease-out), filter 0.18s, background-color 0.18s;
+  transition: scale 0.16s var(--ease-out), filter 0.18s, background-color 0.18s, border-color 0.18s;
+}
+
+.dock-btn-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
 }
 
 .dock-btn[hidden] {
   display: none;
 }
 
+/* 次要按钮（返回陈列）：半透明深底 + 亮描边 */
 .dock-btn.primary {
   background: var(--cta-primary-bg);
   color: var(--cta-primary-ink);
@@ -1866,6 +1965,15 @@ html[data-studio-light="day"] .pity-meter.pity-ready .console-val {
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
   box-shadow: var(--chrome-shadow);
+}
+
+/* 工作证同款：返回类按钮（半透明深底 + 亮描边，左侧留白略小） */
+.dock-btn.secondary {
+  background: rgba(22, 18, 18, 0.62);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  padding: 0 18px 0 14px;
+  box-shadow: none;
 }
 
 .dock-btn:active {
@@ -1990,7 +2098,7 @@ html[data-studio-light="day"] .pity-meter.pity-ready .console-val {
 
 .binder-sub {
   margin: 0;
-  font-family: var(--font-ui);
+  font-family: var(--cf-font-ui);
   font-size: 12.5px;
   font-weight: 600;
   letter-spacing: 0.04em;
@@ -2000,7 +2108,7 @@ html[data-studio-light="day"] .pity-meter.pity-ready .console-val {
 
 .binder-title {
   margin: 0;
-  font-family: var(--font-display);
+  font-family: var(--cf-font-display);
   font-size: 20px;
   font-weight: 600;
   letter-spacing: 0.01em;
@@ -2152,19 +2260,21 @@ html[data-studio-light="day"] .pity-meter.pity-ready .console-val {
 
 .binder-meta-name {
   display: block;
+  text-align: center;
   font-size: 13.5px;
   font-weight: 700;
   line-height: 1.15;
 }
 
+/* 底部一行：显示校墙来源（不再是编号），居中 */
 .binder-meta-sub {
   display: flex;
-  justify-content: space-between;
+  justify-content: center;
   margin-top: 3px;
   font-size: 10.5px;
   font-weight: 600;
   opacity: 0.74;
-  font-variant-numeric: tabular-nums;
+  text-align: center;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -2216,10 +2326,14 @@ html[data-studio-light="day"] .pity-meter.pity-ready .console-val {
   .binder-bar {
     display: none;
   }
+  /* 手机端按钮同样对齐工作证（≤640px：38px 高、0.76rem、左右留白 14/11 与 16/13） */
   .dock-btn {
-    height: 34px;
-    padding: 0 14px;
-    font-size: 12.5px;
+    height: 38px;
+    padding: 0 16px 0 13px;
+    font-size: 0.76rem;
+  }
+  .dock-btn.secondary {
+    padding: 0 14px 0 11px;
   }
   .gesture-hint {
     font-size: 11.5px;
@@ -2227,6 +2341,19 @@ html[data-studio-light="day"] .pity-meter.pity-ready .console-val {
   .gesture-hint::before,
   .gesture-hint::after {
     width: 10px;
+  }
+  /* 手机端：横幅更靠上更紧凑，别压住卡片（上下留白同样保持对称） */
+  .pull-banner {
+    top: 60px;
+    padding: 7px 16px;
+    gap: 2px;
+  }
+  .banner-kicker {
+    font-size: 9px;
+    letter-spacing: 0.18em;
+  }
+  .banner-title {
+    font-size: 13px;
   }
   .binder-grid {
     grid-template-columns: repeat(2, 1fr);
@@ -2466,6 +2593,7 @@ html[data-studio-light="light"] .brand-text-sub {
 .binder-slot.locked .binder-art-mark { color: rgba(255, 255, 255, 0.26); }
 .binder-meta-name {
   display: block;
+  text-align: center;
   font-size: 11px;
   line-height: 1.3;
   white-space: normal;
@@ -2510,8 +2638,25 @@ body.gallery-open .stage { visibility: hidden; }
 body.gallery-open .top-bar {
   display: flex;
   top: calc(var(--site-header-h, 60px) + 8px);
-  right: 24px;
+  /* 回到右上角：网站 header 右侧工具区（搜索/日夜切换/登录）在 header 那一行的最右，
+     本工具簇放在 header 下一行的右侧，垂直方向天然不重叠（header 约 84px，工具区 y≈33，
+     本簇 top ≈ 92px） */
   left: auto;
+  right: 20px;
+  justify-content: flex-end;
+}
+/* 收下卡片时：右上角「晚安信册」胶囊先浮现，卡片再飞向它被收纳 */
+body.collecting .top-bar {
+  display: flex;
+  top: max(16px, env(safe-area-inset-top));
+  left: auto;
+  right: 20px;
+  justify-content: flex-end;
+  animation: binder-capsule-in 0.32s cubic-bezier(0.22, 0.75, 0.2, 1) both;
+}
+@keyframes binder-capsule-in {
+  from { opacity: 0; translate: 14px 0; }
+  to { opacity: 1; translate: 0 0; }
 }
 body.gallery-open .utility-cluster {
   -webkit-backdrop-filter: none;
@@ -2545,6 +2690,31 @@ body.gallery-open .bottom-chrome { display: none; }
   margin: 0;
   font: 500 13px / 1.5 "PingFang SC", "Microsoft YaHei", sans-serif;
   color: #b9a9d4;
+}
+/* 陈列台进度提示（main.js 的 renderGalleryProgress() 往 #galleryTotal 写文案）：
+   绝对定位在底部居中 —— 卡包弧线的两端正好沉在画面底部，这里是弧线淡出区，互不遮挡 */
+#galleryTotal {
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  z-index: 3;
+  margin: 0;
+  padding: 5px 14px;
+  max-width: calc(100% - 32px);
+  border-radius: 999px;
+  background: rgba(14, 11, 30, 0.72);
+  border: 1px solid rgba(228, 211, 168, 0.16);
+  color: rgba(240, 233, 216, 0.82);
+  font: 500 12px / 1.5 "PingFang SC", "Microsoft YaHei", sans-serif;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+@media (max-width: 520px) {
+  #galleryTotal { bottom: 12px; padding: 4px 10px; font-size: 11px; }
 }
 /* ---------- 首页半圆卡包阵列：铝箔卡包铺满整屏弧线，无预选高亮 ---------- */
 .pack-fan {
@@ -2620,25 +2790,7 @@ body.gallery-open .bottom-chrome { display: none; }
   object-fit: contain;
   -webkit-user-drag: none;
 }
-.fan-arrow {
-  position: absolute;
-  top: 50%;
-  translate: 0 -50%;
-  width: 38px;
-  height: 38px;
-  padding: 0 0 3px;
-  border-radius: 50%;
-  border: 1px solid rgba(228, 211, 168, 0.36);
-  background: rgba(12, 14, 28, 0.72);
-  color: #f0dfb2;
-  font: 400 24px / 1 system-ui, sans-serif;
-  cursor: pointer;
-  z-index: 30;
-  transition: background 0.2s ease, border-color 0.2s ease;
-}
-.fan-arrow:hover { background: rgba(30, 34, 60, 0.92); border-color: rgba(228, 211, 168, 0.68); }
-.fan-arrow.prev { left: 4px; }
-.fan-arrow.next { right: 4px; }
+/* 屏幕左右两边的翻页箭头已移除（左右滑动 + 滚轮 + 拖动仍可切换） */
 .pack-fan-caption {
   margin: 14px 24px 0;
   text-align: center;
@@ -2655,10 +2807,9 @@ body.gallery-open .bottom-chrome { display: none; }
 }
 @media (max-width: 520px) {
   .pack-fan { min-height: 250px; }
-  .fan-item.pack-host { --fan-w: 82px; }
-  .fan-arrow { width: 32px; height: 32px; font-size: 20px; }
-  .fan-arrow.prev { left: 2px; }
-  .fan-arrow.next { right: 2px; }
+  /* 手机端：34 张密排成一把摊满屏幕的大扇子；卡宽 90px，弧上间距约 40px ⇒ 每张露出约 50px，
+     牌面图案看得清（参考图就是这个观感） */
+  .fan-item.pack-host { --fan-w: clamp(78px, 23vw, 96px); }
 }
 
 

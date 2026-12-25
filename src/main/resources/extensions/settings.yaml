@@ -21,6 +21,15 @@ spec:
           name: quotaExhaustedMessage
           label: 次数用尽提示文案
           value: 今日抽卡次数已用完，明天再来吧。
+        # ⚠️ 这个字段必须保留（哪怕不用）：Halo 会把表单值写进 ConfigMap，
+        # 一旦从 schema 里删掉，ConfigMap 里的历史字段会导致整份配置反序列化失败 ⇒
+        # 后台「抽卡」tab 整片空白（plugin-goodnight 踩过同样的坑，见其 settings.yaml 注释）。
+        # 留空值即可，前台不再使用它。
+        - $formkit: text
+          name: pageUrl
+          label: 抽卡翻信页地址
+          help: 已停用：抽卡翻信页由主题模板「抽卡翻信」的单页提供，地址固定为 /cardflip，此项无需填写。
+          value: ""
     - group: copy
       label: 前台文案
       formSchema:

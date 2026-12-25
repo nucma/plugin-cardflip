@@ -84,7 +84,11 @@ export function deviceId() {
 /** 读取抽卡规则（失败/无后端时回退：不限次、可重复）。 */
 export async function loadDrawState() {
   try {
-    const res = await fetch(new URL('../api/state', import.meta.url), { headers: { accept: 'application/json' } });
+    // 必须带 device：服务端按 device（回退 IP）统计额度，
+    // 不带的话查的是 IP 的额度，而上报记在 device 上 ⇒ 永远显示没用完
+    const url = new URL('../api/state', import.meta.url);
+    url.searchParams.set('device', deviceId());
+    const res = await fetch(url, { headers: { accept: 'application/json' }, cache: 'no-store' });
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -94,15 +98,22 @@ export async function loadDrawState() {
 
 /** 上报一次抽卡（扣减每日额度）；无后端时静默忽略。返回最新 state 或 null。 */
 export async function recordDraw(cardId) {
+  const device = deviceId();
+  // Halo 的 Spring Security CSRF filter 只拦 POST/PUT/PATCH/DELETE，
+  // 自定义路由 POST /cardflip/api/record 会被拦成 403 ⇒ 每日额度永远扣不上。
+  // 因此上报走 GET（不拦截）：GET /cardflip/api/record?device=..&cardId=..
+  const url = new URL('../api/record', import.meta.url);
+  url.searchParams.set('device', device);
+  url.searchParams.set('cardId', cardId);
   try {
-    const res = await fetch(new URL('../api/record', import.meta.url), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ device: deviceId(), cardId }),
-    });
-    if (!res.ok) return null;
+    const res = await fetch(url, { headers: { accept: 'application/json' }, cache: 'no-store' });
+    if (!res.ok) {
+      console.warn('[cardflip] 抽卡上报失败：HTTP', res.status);
+      return null;
+    }
     return await res.json();
-  } catch {
+  } catch (err) {
+    console.warn('[cardflip] 抽卡上报失败：', err && err.message ? err.message : err);
     return null;
   }
 }

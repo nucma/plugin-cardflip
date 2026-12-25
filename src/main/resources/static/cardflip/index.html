@@ -9,36 +9,17 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%232b2340'/><path d='M16 4 19.2 12.8 28 16 19.2 19.2 16 28 12.8 19.2 4 16 12.8 12.8Z' fill='%23c9bcd9'/></svg>">
   <title>cardflip</title>
   <link rel="stylesheet" href="src/styles.css">
-  <link rel="stylesheet" href="src/site-header.css">
 </head>
 <body class="gallery-open">
   <h1 class="sr-only">cardflip 抽卡翻信互动体验台</h1>
 
-  <!-- 全站 header：运行时 fetch 站点真实页头注入（仅首页陈列台显示，拆包页不显示）。
-       静态兜底结构保留在此，注入成功后会被真实 header 替换。 -->
-  <header class="site-header">
-    <div class="site-header-inner">
-      <a class="sh-brand" href="/">
-        <span class="sh-logo" aria-hidden="true"></span>
-        <b>全国高校自媒体联盟</b>
-        <u>NUCMA</u>
-      </a>
-      <nav class="sh-nav" aria-label="全站导航">
-        <a href="/"><span>首页</span></a>
-        <a href="/links" target="_parent"><span>友情链接</span></a>
-        <a href="/members" target="_top"><span>成员列表</span></a>
-      </nav>
-      <div class="sh-cta">
-        <a class="sh-cta-primary" href="/submit">投稿文章</a>
-        <a class="sh-cta-ghost" href="/members">加入联盟</a>
-      </div>
-    </div>
-  </header>
+  <!-- 全站 header：已改由主题模板渲染（page_cardflip.html 套 modules/layout），
+       header 与站内其它页面完全同源、按钮原生可点。插件自带页不再注入 header。 -->
 
   <!-- 右上角灯光/音效工具簇（首页陈列台显示在 header 下方；拆包页不显示） -->
   <header class="top-bar">
     <div class="utility-cluster">
-      <button class="util-btn binder-top" id="binderBtn" type="button" aria-haspopup="dialog" aria-controls="binderModal" aria-label="晚安信册（查看 28 封已收录晚安信）">
+      <button class="util-btn binder-top" id="binderBtn" type="button" aria-haspopup="dialog" aria-controls="binderModal" aria-label="晚安信册">
         <svg class="binder-icon" viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
           <rect x="3" y="2.5" width="14" height="15" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.5"/>
           <path d="M6.8 2.5v15M10.2 7.2h3.8M10.2 10.4h2.6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
@@ -73,9 +54,7 @@
   <!-- 首页卡包陈列台：22 个晚安卡包沿屏幕半圆弧多叠横滑，点任意卡包直接抽出撕开（标题/底栏在陈列台状态全部隐藏） -->
   <section class="pack-gallery" id="packGallery" aria-label="卡包陈列台">
     <div class="pack-fan" id="packFan" aria-label="卡包半圆阵列" tabindex="0">
-      <button class="fan-arrow prev" id="fanPrev" type="button" aria-label="向左滑动">‹</button>
       <div class="fan-track" id="packGrid"></div>
-      <button class="fan-arrow next" id="fanNext" type="button" aria-label="向右滑动">›</button>
     </div>
   </section>
 
@@ -163,11 +142,28 @@
 
     <footer class="console-dock" id="controlConsole" aria-label="抽卡操作" hidden>
       <div class="console-actions" id="actionDock">
-        <button class="dock-btn primary" id="flipAllBtn" type="button" hidden>翻开这封信</button>
-        <button class="dock-btn primary" id="againBtn" type="button" hidden>收下卡片</button>
-        <button class="dock-btn secondary" id="backBtn" type="button" hidden>返回陈列</button>
+        <button class="dock-btn secondary" id="backBtn" type="button" hidden>
+          <svg class="dock-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"></path><path d="m11 18-6-6 6-6"></path></svg>
+          <span class="dock-btn-label">返回陈列</span>
+        </button>
+        <button class="dock-btn primary" id="flipAllBtn" type="button" hidden>
+          <svg class="dock-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 7v14"></path><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"></path></svg>
+          <span class="dock-btn-label">翻开这封信</span>
+        </button>
+        <button class="dock-btn primary" id="againBtn" type="button" hidden>
+          <svg class="dock-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"></path><path d="m7 10 5 5 5-5"></path><path d="M5 21h14"></path></svg>
+          <span class="dock-btn-label">收下卡片</span>
+        </button>
       </div>
     </footer>
+  </div>
+
+  <!-- 首屏底部：手机端呼吸灯提示（居中标语） -->
+  <div class="gallery-footer">
+    <p class="tap-hint" id="tapHint" aria-hidden="true">
+      <span class="tap-hint-dot"></span>
+      <span class="tap-hint-text">点击抽取晚安卡</span>
+    </p>
   </div>
 
   <!-- 28 封晚安信典藏册弹窗 -->
