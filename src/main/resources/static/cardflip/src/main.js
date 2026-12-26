@@ -162,13 +162,23 @@ function loadBinderState() {
 let binderState = loadBinderState();
 let luckArmed = false;
 let collectingCard = null; // 正在飞向右上角卡包「收下卡片」的那张卡
-let currentPackRoll = null; // { entries: [{ def, foilVariant }], isGodPack, maxRank, topRarity }
+let currentPackRoll = null; // { entries: [{ def, foilVariant }], isGodPack, maxRank, topRarity, isOwnCard? }
+let forcedPackDef = null; // 「想抽自己的」邮箱匹配后指定下一包必出这张，且不计入每日额度
 let bannerHideTimer = null;
 let peekAuraTimer = null;
 
 // 抽卡规则（后端 /api/state）：dailyDrawLimit / allowDuplicates / remaining 等；无后端时 null = 不限
 let drawState = null;
 let drawLimitExhausted = false;
+// 后台开关：是否允许前台用户点击「重置存档」（默认 true 兼容旧行为，/api/state 下发后生效）
+let allowResetArchive = true;
+
+function updateResetArchiveUi() {
+  if (!resetBinderBtn) return;
+  resetBinderBtn.style.display = allowResetArchive ? '' : 'none';
+  resetBinderBtn.disabled = !allowResetArchive;
+  resetBinderBtn.setAttribute('aria-hidden', allowResetArchive ? 'false' : 'true');
+}
 // 前台文案（后端 /api/state.copy），无后端时用代码默认值
 const copyTexts = {
   tearHint: '撕开今晚的信',
@@ -185,6 +195,8 @@ async function refreshDrawState() {
   const s = await loadDrawState();
   drawState = s;
   drawLimitExhausted = Boolean(s && s.dailyDrawLimit > 0 && s.remaining <= 0);
+  allowResetArchive = !(s && s.allowResetArchive === false);
+  updateResetArchiveUi();
   if (s && s.copy) {
     for (const k of Object.keys(copyTexts)) {
       if (s.copy[k] != null && String(s.copy[k]).trim() !== '') copyTexts[k] = String(s.copy[k]);
@@ -228,6 +240,7 @@ function recordCardUnlock(def, foilVariant) {
   const prev = binderState.owned[def.id];
   const isNew = !prev;
   const entry = prev || { count: 0, foils: [] };
+  if (isNew && !entry.firstAt) entry.firstAt = Date.now(); // 首次抽中时间：图鉴按抽中先后排前
   entry.count += 1;
   if (foilVariant && !entry.foils.includes(foilVariant.label)) {
     entry.foils.push(foilVariant.label);
@@ -238,10 +251,64 @@ function recordCardUnlock(def, foilVariant) {
   return isNew;
 }
 
-function updateHud() {
+let hudAnimRaf = 0;
+let hudDisplayedUnlocked = 0; // 胶囊上当前显示出的分子（已收录数）
+let hudDisplayedTotal = 0; // 胶囊上当前显示出的分母（卡池总数，也走增长动效）
+
+function updateHud({ animate = true } = {}) {
   const unlockedCount = countOwnedInPool();
-  binderCountEl.textContent = `${unlockedCount} / ${CARD_POOL.length}`;
-  binderBtn.style.setProperty('--binder-pct', `${Math.round((unlockedCount / CARD_POOL.length) * 100)}%`);
+  const total = CARD_POOL.length || 0;
+  const pct = total ? Math.round((unlockedCount / total) * 100) : 0;
+  binderBtn.style.setProperty('--binder-pct', `${pct}%`);
+  // 首帧前隐藏数值（样式表默认 #binderCount 隐藏，即使旧模板写死 0 / 28 也不会露出），就绪后显式放开
+  binderCountEl.style.visibility = 'visible';
+  if (hudAnimRaf) {
+    cancelAnimationFrame(hudAnimRaf);
+    hudAnimRaf = 0;
+  }
+  const dirty = hudDisplayedUnlocked !== unlockedCount || hudDisplayedTotal !== total;
+  if (!animate || prefersReducedMotion || typeof requestAnimationFrame !== 'function' || !dirty) {
+    hudDisplayedUnlocked = unlockedCount;
+    hudDisplayedTotal = total;
+    binderCountEl.textContent = `${unlockedCount} / ${total}`;
+  } else {
+    const fromU = hudDisplayedUnlocked;
+    const toU = unlockedCount;
+    const fromT = hudDisplayedTotal;
+    const toT = total;
+    const spanU = Math.abs(toU - fromU);
+    const spanT = Math.abs(toT - fromT);
+    // 分子、分母同屏同步均分步进（各自把整数均分到同一段时长里），分子 +1 的小变化也能看清；
+    // 大跨度（如总数 0→149）滚动更久，像计数器往上滚
+    const maxSpan = Math.max(spanU, spanT);
+    const dur = Math.min(2600, Math.max(960, 900 + maxSpan * 10));
+    binderCountEl.classList.remove('is-bumping');
+    void binderCountEl.offsetWidth; // 重启动画
+    binderCountEl.classList.add('is-bumping');
+    const start = performance.now();
+    const step = (now) => {
+      // 首帧 rAF 时间戳可能早于 start，必须夹住下限防负数
+      const t = Math.min(1, Math.max(0, (now - start) / dur));
+      const valU = toU >= fromU
+        ? fromU + Math.min(spanU, Math.floor(t * (spanU + 2)))
+        : fromU - Math.min(spanU, Math.floor(t * (spanU + 2)));
+      const valT = toT >= fromT
+        ? fromT + Math.min(spanT, Math.floor(t * (spanT + 2)))
+        : fromT - Math.min(spanT, Math.floor(t * (spanT + 2)));
+      hudDisplayedUnlocked = valU;
+      hudDisplayedTotal = valT;
+      binderCountEl.textContent = `${valU} / ${valT}`;
+      if (t < 1) {
+        hudAnimRaf = requestAnimationFrame(step);
+      } else {
+        hudAnimRaf = 0;
+        hudDisplayedUnlocked = toU;
+        hudDisplayedTotal = toT;
+        binderCountEl.textContent = `${toU} / ${toT}`;
+      }
+    };
+    hudAnimRaf = requestAnimationFrame(step);
+  }
 
   renderGalleryProgress();
 }
@@ -783,33 +850,25 @@ function showPullBanner(kicker, title, durationMs = 2900) {
   }, durationMs);
 }
 
-/* ---------- 单抽权重：每次拆包只出 1 张，在当前卡包内按稀有度加权 ---------- */
-const RARITY_WEIGHTS = [['common', 62], ['rare', 24], ['holo', 9], ['ultra', 4], ['secret', 1]];
-const PITY_WEIGHTS = [['ultra', 72], ['secret', 28]];
-const GOD_WEIGHTS = [['holo', 34], ['ultra', 46], ['secret', 20]];
-
-function rollRarityByWeights(weights) {
-  const total = weights.reduce((acc, [, w]) => acc + w, 0);
-  let r = Math.random() * total;
-  for (const [key, w] of weights) {
-    r -= w;
-    if (r <= 0) return key;
-  }
-  return weights[weights.length - 1][0];
-}
-
+/* ---------- 单抽规则：每次拆包只出 1 张，全卡池严格等概率、不按卡包分范围 ---------- */
+// 首页不同颜色/款式的卡包只是外观皮肤，候选池永远是 CARD_POOL；
+// 不再按第一晚/第二晚切割抽卡范围，也不再按稀有度加权（所有交换晚安同为 common）。
 function activePackPool() {
-  const pool = (activePack?.ids || []).map((id) => CARD_BY_ID.get(id)).filter(Boolean);
-  return pool.length ? pool : CARD_POOL;
+  return CARD_POOL;
 }
 
 function generatePackRoll({ forceGod = false } = {}) {
-  // 池内等概率抽 1 张；是否去重由后台 allowDuplicates 控制（默认优先未收录）
-  const pool = activePackPool();
+  const pool = CARD_POOL;
   const isGodPack = forceGod || Math.random() < 0.08;
   const allowDuplicates = Boolean(drawState && drawState.allowDuplicates);
-  const fresh = pool.filter((c) => !binderState.owned[c.id]);
-  const def = allowDuplicates ? pickOne(pool) : pickOne(fresh.length ? fresh : pool);
+  let candidates = pool;
+  if (!allowDuplicates) {
+    // 关闭重复时：在全卡池「未收录」集合内等概率抽（与点了哪个外观卡包无关）；
+    // 只有全卡池都集齐后，才回到全卡池等概率抽（允许重复）。
+    const unowned = pool.filter((c) => !binderState.owned[c.id]);
+    if (unowned.length) candidates = unowned;
+  }
+  const def = pickOne(candidates);
   return { entries: [{ def, foilVariant: GOD_FOIL }], isGodPack, maxRank: 5, topRarity: 'secret' };
 }
 
@@ -1731,7 +1790,7 @@ function applyGoodnightText(cardEl, def) {
   }
   const artMark = cardEl.querySelector('.gn-art-mark');
   if (artMark) {
-    const markLabel = def.paragraph ? `P${String(def.paragraph).padStart(2, '0')}` : def.no ? String(def.no).padStart(2, '0') : (def.theme || '晚安');
+    const markLabel = def.paragraph ? `P${String(def.paragraph).padStart(2, '0')}` : (def.displayNo || def.no) ? String(def.displayNo || def.no).padStart(2, '0') : (def.theme || '晚安');
     artMark.textContent = `✦ ${markLabel} ✦`;
   }
 
@@ -2226,7 +2285,22 @@ function renderBinderGrid() {
   binderStatsText.textContent = `图鉴 ${unlockedCount} / ${CARD_POOL.length}`;
 
   binderGrid.replaceChildren();
-  for (const def of CARD_POOL) {
+  // 第 1 格固定放「想抽自己的？」按钮，不放卡片
+  binderGrid.append(buildSelfDrawSlot());
+  const poolOrder = new Map(CARD_POOL.map((c, i) => [c.id, i]));
+  // 已抽中的卡从第 2 格开始按编号从小到大依次排（✦4、✦21、✦49…），未抽中的排在后面保持原顺序
+  const orderedPool = [...CARD_POOL].sort((a, b) => {
+    const ra = binderState.owned[a.id];
+    const rb = binderState.owned[b.id];
+    if (Boolean(ra) !== Boolean(rb)) return ra ? -1 : 1;
+    if (ra && rb) {
+      const na = Number(a.displayNo || a.no) || 0;
+      const nb = Number(b.displayNo || b.no) || 0;
+      if (na !== nb) return na - nb;
+    }
+    return poolOrder.get(a.id) - poolOrder.get(b.id);
+  });
+  for (const def of orderedPool) {
     const rec = binderState.owned[def.id];
     const unlocked = Boolean(rec);
     const btn = document.createElement('button');
@@ -2251,15 +2325,9 @@ function renderBinderGrid() {
       foil.textContent = copyTexts.bannerKicker;
       art.append(foil);
     }
-    if (unlocked) {
-      const count = document.createElement('span');
-      count.className = 'binder-count-pill';
-      count.textContent = `x${rec.count}`;
-      art.append(count);
-    }
     const mark = document.createElement('span');
     mark.className = 'binder-art-mark';
-    mark.textContent = unlocked ? (def.paragraph ? `P${String(def.paragraph).padStart(2, '0')}` : def.no ? `✦ ${def.no}` : def.theme || '晚安') : '?';
+    mark.textContent = unlocked ? (def.paragraph ? `P${String(def.paragraph).padStart(2, '0')}` : (def.displayNo || def.no) ? `✦ ${def.displayNo || def.no}` : def.theme || '晚安') : '?';
     art.append(mark);
     btn.append(art);
 
@@ -2267,18 +2335,187 @@ function renderBinderGrid() {
     plaque.className = 'binder-plaque';
     const name = document.createElement('span');
     name.className = 'binder-meta-name';
-    name.textContent = unlocked ? def.name : 'UNREVEALED';
+    // 铭牌上排：谁写的（署名第一截，去掉「· 校墙」后缀；没有署名时退回卡片名）
+    const author = String(def.signer || def.name || '').split(' · ')[0].trim() || def.name || '匿名同学';
+    // 铭牌下排：所属校墙（没有校墙就不显示这一行，不拿「晚安计划」占位）
+    const wall = String(def.wall || def.school || '').trim();
+    name.textContent = unlocked ? author : 'UNREVEALED';
+    name.title = unlocked ? author : '';
     const sub = document.createElement('div');
     sub.className = 'binder-meta-sub';
     const serial = document.createElement('span');
-    // 底部不再显示编号，改为显示校墙（来源）
-    serial.textContent = unlocked ? (def.wall || def.school || '晚安计划') : '';
+    serial.textContent = unlocked ? wall : '';
+    serial.title = unlocked ? wall : '';
     sub.append(serial); // 不再显示稀有度标记
+    sub.style.display = !unlocked || wall ? '' : 'none';
     plaque.append(name, sub);
     btn.append(plaque);
     binderGrid.append(btn);
   }
 }
+
+const SELF_DRAW_NOT_FOUND = '没有查询到您的报名信息';
+
+function buildSelfDrawSlot() {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'binder-slot binder-self-slot';
+  btn.setAttribute('aria-label', '想抽自己的？');
+  btn.innerHTML =
+    '<span class="binder-self-pill">' + copyTexts.bannerKicker + '</span>' +
+    '<span class="binder-self-body">' +
+      '<svg class="binder-self-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+        '<rect x="3" y="5.5" width="18" height="13" rx="2.2"></rect><path d="M3.6 6.8 12 13l8.4-6.2"></path>' +
+      '</svg>' +
+      '<span class="binder-self-text">想抽自己的？</span>' +
+    '</span>' +
+    '<span class="binder-self-foot">填写报名邮箱</span>';
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    sound.call('click');
+    openSelfMailModal();
+  });
+  return btn;
+}
+
+/* ---------- 想抽自己的？：邮箱匹配报名信息 → 跳拆包台拆自己的卡（不占每日额度） ---------- */
+let selfMailModal = null;
+let selfMailInput = null;
+let selfMailMsg = null;
+let selfMailSubmitBtn = null;
+let selfMailQuerying = false;
+
+function ensureSelfMailModal() {
+  if (selfMailModal) return;
+  const wrap = document.createElement('div');
+  wrap.className = 'self-mail-backdrop';
+  wrap.hidden = true;
+  wrap.innerHTML =
+    '<div class="self-mail-dialog" role="dialog" aria-modal="true" aria-labelledby="selfMailTitle">' +
+      '<button type="button" class="self-mail-close" aria-label="关闭">×</button>' +
+      '<p class="self-mail-kicker">想抽自己的？</p>' +
+      '<h3 class="self-mail-title" id="selfMailTitle">凭邮箱拆开属于你的晚安信</h3>' +
+      '<p class="self-mail-desc">输入报名时填写的邮箱，匹配到报名信息就会跳到拆包台拆你自己的那张信，不计入每日抽卡次数。</p>' +
+      '<form class="self-mail-form" novalidate>' +
+        '<label class="self-mail-label" for="selfMailEmailInput">报名邮箱</label>' +
+        '<input class="self-mail-input" id="selfMailEmailInput" type="email" inputmode="email" autocomplete="email" placeholder="请输入报名时填写的邮箱">' +
+        '<p class="self-mail-msg" aria-live="polite"></p>' +
+        '<div class="self-mail-actions">' +
+          '<button type="button" class="self-mail-btn secondary">取消</button>' +
+          '<button type="submit" class="self-mail-btn primary">查询并拆包</button>' +
+        '</div>' +
+      '</form>' +
+    '</div>';
+  document.body.append(wrap);
+  selfMailModal = wrap;
+  selfMailInput = wrap.querySelector('#selfMailEmailInput');
+  selfMailMsg = wrap.querySelector('.self-mail-msg');
+  selfMailSubmitBtn = wrap.querySelector('button[type="submit"]');
+
+  wrap.addEventListener('click', (e) => {
+    if (e.target === wrap || e.target.closest('.self-mail-close') || e.target.closest('.self-mail-btn.secondary')) {
+      closeSelfMailModal();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && selfMailModal && !selfMailModal.hidden) {
+      e.stopPropagation();
+      closeSelfMailModal();
+    }
+  }, true);
+  wrap.querySelector('form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    submitSelfMail();
+  });
+}
+
+function openSelfMailModal() {
+  ensureSelfMailModal();
+  selfMailMsg.textContent = '';
+  selfMailMsg.className = 'self-mail-msg';
+  selfMailSubmitBtn.disabled = false;
+  selfMailQuerying = false;
+  selfMailModal.hidden = false;
+  window.setTimeout(() => selfMailInput && selfMailInput.focus(), 40);
+}
+
+function closeSelfMailModal() {
+  if (selfMailModal) selfMailModal.hidden = true;
+}
+
+async function submitSelfMail() {
+  if (selfMailQuerying) return;
+  const email = (selfMailInput.value || '').trim();
+  if (!email || !email.includes('@')) {
+    selfMailMsg.textContent = '请输入有效的邮箱地址';
+    selfMailMsg.className = 'self-mail-msg is-error';
+    selfMailInput.focus();
+    return;
+  }
+  selfMailQuerying = true;
+  selfMailSubmitBtn.disabled = true;
+  selfMailMsg.textContent = '正在查询报名信息…';
+  selfMailMsg.className = 'self-mail-msg is-loading';
+  try {
+    const url = new URL('../api/my-card', import.meta.url);
+    url.searchParams.set('email', email);
+    const res = await fetch(url, { headers: { accept: 'application/json' }, cache: 'no-store' });
+    const data = res.ok ? await res.json() : null;
+    const row = data && data.found && data.card ? data.card : null;
+    const def = row ? CARD_BY_ID.get(row.id) : null;
+    if (def) {
+      closeSelfMailModal();
+      closeBinder();
+      startOwnCardDraw(def);
+      return;
+    }
+    selfMailMsg.textContent = res.ok ? SELF_DRAW_NOT_FOUND : '查询失败，请稍后再试';
+    selfMailMsg.className = 'self-mail-msg is-error';
+  } catch (err) {
+    selfMailMsg.textContent = '查询失败，请稍后再试';
+    selfMailMsg.className = 'self-mail-msg is-error';
+  } finally {
+    selfMailQuerying = false;
+    selfMailSubmitBtn.disabled = false;
+  }
+}
+
+function startOwnCardDraw(def) {
+  activePack = PACKS.find((p) => (p.ids || []).includes(def.id)) || activePack || PACKS[0];
+  forcedPackDef = def;
+  luckArmed = false;
+  resetStageCards();
+  hidePackGallery();
+  enterFreshPack();
+  const author = String(def.signer || def.name || '').split(' · ')[0].trim() || def.name || copyTexts.packTag;
+  if (gestureHint) {
+    gestureHint.textContent = `${author} · 这是你自己的信，撕开看看（不计入每日次数）`;
+  }
+  liveStatus.textContent = '已定位到你自己的晚安信卡包，撕开卡包即可拆信（不计入每日抽卡次数）。';
+}
+
+/* 顶部工具簇：在声音按钮（#muteBtn）前面插入「抽自己的」按钮，点击直接弹邮箱查询 */
+function ensureSelfTopBtn() {
+  const muteBtn = document.getElementById('muteBtn');
+  if (!muteBtn || document.getElementById('selfDrawTopBtn')) return;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.id = 'selfDrawTopBtn';
+  btn.className = 'util-btn util-self-btn';
+  btn.setAttribute('aria-label', '想抽自己的？');
+  btn.title = '想抽自己的？';
+  btn.innerHTML =
+    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<rect x="3" y="5.5" width="18" height="13" rx="2.2"></rect><path d="M3.6 6.8 12 13l8.4-6.2"></path>' +
+    '</svg><span>抽自己的</span>';
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    sound.call('click');
+    openSelfMailModal();
+  });
+  muteBtn.parentNode.insertBefore(btn, muteBtn);
+}
+ensureSelfTopBtn();
 
 function openBinder() {
   sound.call('click');
@@ -2305,6 +2542,7 @@ closeBinderBtn.addEventListener('click', () => {
 binderBackdrop.addEventListener('click', closeBinder);
 
 resetBinderBtn.addEventListener('click', () => {
+  if (!allowResetArchive) return;
   sound.call('click');
   binderState = { packsOpened: 0, pitySinceUltra: 0, owned: {} };
   saveBinderState();
@@ -2349,7 +2587,19 @@ function enterFreshPack() {
 
   currentTheme = activePack?.theme || PACK_THEMES[0];
 
-  currentPackRoll = generatePackRoll({ forceGod: luckArmed });
+  if (forcedPackDef) {
+    const ownDef = forcedPackDef;
+    forcedPackDef = null;
+    currentPackRoll = {
+      entries: [{ def: ownDef, foilVariant: GOD_FOIL }],
+      isGodPack: false,
+      maxRank: (RARITY_META[ownDef.rarity] && RARITY_META[ownDef.rarity].rank) || 1,
+      topRarity: ownDef.rarity || 'common',
+      isOwnCard: true,
+    };
+  } else {
+    currentPackRoll = generatePackRoll({ forceGod: luckArmed });
+  }
 
   // 拆包舞台卡包统一用彩色铝箔主题（不再跟 4 个包主题换色），与首页陈列台同款
   applyColorFoil(pack);
@@ -2450,9 +2700,10 @@ function triggerPackBurst() {
   saveBinderState();
   updateHud();
 
-  // 上报服务端扣减每日额度（无后端时静默忽略），并同步本地 remaining
+  // 上报服务端扣减每日额度（无后端时静默忽略），并同步本地 remaining；
+  // 「想抽自己的」拆自己的卡不计入每日额度，直接跳过上报（服务端自然也不加计数）
   const drawnDef = currentPackRoll.entries[0].def;
-  recordDraw(drawnDef.id).then((r) => {
+  if (!currentPackRoll.isOwnCard) recordDraw(drawnDef.id).then((r) => {
     if (r && r.ok) {
       drawState = drawState || {};
       drawState.remaining = r.remaining;

@@ -1,0 +1,24 @@
+apiVersion: v1alpha1
+kind: Role
+metadata:
+  name: role-template-cardflip-manage
+  labels:
+    halo.run/role-template: "true"
+  annotations:
+    rbac.authorization.halo.run/module: "cardflip"
+    rbac.authorization.halo.run/display-name: "抽卡管理"
+    rbac.authorization.halo.run/ui-permissions: |
+      ["plugin:cardflip:manage"]
+rules:
+  # 累计抽卡统计读取与清零（仅管理员，未聚合到匿名角色）
+  - apiGroups: [ "api.cardflip.halo.run" ]
+    resources: [ "draw-stats" ]
+    verbs: [ "get", "delete" ]
+  # 全部设置（basic 与 copy）读写：GET -> get，PUT -> update
+  - apiGroups: [ "api.cardflip.halo.run" ]
+    resources: [ "settings" ]
+    verbs: [ "get", "update" ]
+  # 前台「重置存档」开关修改（PUT -> update，兼容保留）
+  - apiGroups: [ "api.cardflip.halo.run" ]
+    resources: [ "allow-reset-archive" ]
+    verbs: [ "update" ]

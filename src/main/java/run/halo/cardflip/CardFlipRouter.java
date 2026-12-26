@@ -60,18 +60,22 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
     private final ReactiveExtensionClient client;
     private final CardFlipSetting setting;
     private final CardFlipDrawStore drawStore;
+    private final CardFlipStatsStore statsStore;
 
     private final RouterFunction<ServerResponse> delegate;
 
-    public CardFlipRouter(ReactiveExtensionClient client, CardFlipSetting setting, CardFlipDrawStore drawStore) {
+    public CardFlipRouter(ReactiveExtensionClient client, CardFlipSetting setting, CardFlipDrawStore drawStore,
+                          CardFlipStatsStore statsStore) {
         org.slf4j.LoggerFactory.getLogger(CardFlipRouter.class).info("CardFlipRouter bean created");
         this.client = client;
         this.setting = setting;
         this.drawStore = drawStore;
+        this.statsStore = statsStore;
         this.delegate = RouterFunctions.route()
             // 前台页不再由插件提供：/cardflip 由主题模板「抽卡翻信」渲染的单页接管
             // （与 PluginGoodnight 同一套做法 —— 插件只提供 API 与静态资源）
             .GET(PREFIX + "/api/cards", this::cards)
+            .GET(PREFIX + "/api/my-card", this::myCard)
             .GET(PREFIX + "/api/state", this::state)
             .POST(PREFIX + "/api/record", this::record)
             .GET(PREFIX + "/api/record", this::recordByGet)
@@ -133,6 +137,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
         var basic = new java.util.LinkedHashMap<String, Object>();
         basic.put("dailyDrawLimit", 5);
         basic.put("allowDuplicates", false);
+        basic.put("allowResetArchive", true);
         basic.put("quotaExhaustedMessage", "今日抽卡次数已用完，明天再来吧。");
         basic.put("pageUrl", "");
         var copy = new java.util.LinkedHashMap<String, Object>();
@@ -249,6 +254,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                     var body = new LinkedHashMap<String, Object>();
                     body.put("dailyDrawLimit", cfg.getDailyDrawLimit());
                     body.put("allowDuplicates", cfg.isAllowDuplicates());
+                    body.put("allowResetArchive", cfg.isAllowResetArchive());
                     body.put("quotaExhaustedMessage", cfg.getQuotaExhaustedMessage());
                     body.put("usedToday", drawn.size());
                     body.put("drawnIds", drawn);
@@ -318,7 +324,21 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                     return body;
                 })
                 .flatMap(body -> Boolean.TRUE.equals(body.get("ok"))
-                    ? drawStore.recordDraw(identity, cardId).thenReturn(body)
+                    ? drawStore.recordDraw(identity, cardId)
+                        .then(statsStore.incrementTotal(drawStore.todayDrawTotal().map(Integer::longValue)))
+                        .map(total -> {
+                            body.put("totalDrawCount", total);
+                            return body;
+                        })
+                        // 累计计数写入偶发冲突失败时不影响用户正常抽卡与每日额度结果
+                        .onErrorResume(e -> {
+                            org.slf4j.LoggerFactory.getLogger(CardFlipRouter.class)
+                                .warn("累计抽卡计数累加失败，降级返回当前值: {}", e.toString());
+                            return statsStore.get().map(s -> {
+                                body.put("totalDrawCount", s.totalDrawCount());
+                                return body;
+                            });
+                        })
                     : Mono.just(body)))
             .defaultIfEmpty(new LinkedHashMap<String, Object>());
     }
@@ -360,52 +380,23 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
     }
 
     private Map<String, Object> assemble(List<GoodnightLetterView> letters, List<SignupView> signups) {
+        // 官方来信不进卡池：只组装用户报名时写的交换晚安（Signup.spec.wish）
+        var cards = buildExchangeCards(signups);
+        var body = new LinkedHashMap<String, Object>();
+        body.put("source", "PluginGoodnight (read-only)");
+        body.put("letterTasks", letters.size());
+        body.put("signups", signups.size());
+        body.put("count", cards.size());
+        body.put("cards", cards);
+        return body;
+    }
+
+    /**
+     * 把交换晚安报名组装成卡片行（只读，排除未填写 wish 与 reject/fail 状态）。
+     * 单独抽出供 /api/cards 与 /api/my-card 共用，保证同一条报名的卡 id（gn-exchange-n1/n2-*）完全一致。
+     */
+    private List<Map<String, Object>> buildExchangeCards(List<SignupView> signups) {
         var cards = new ArrayList<Map<String, Object>>();
-        var nightSeq = new int[] {0, 0};
-
-        // 1) 官方来信：GoodnightLetter.spec.letters[]；没有多封时退回 mailBody / 单封
-        for (var task : letters) {
-            var spec = task.getSpec();
-            if (spec == null) {
-                continue;
-            }
-            var night = nightOf(spec.getTitle());
-            var bodies = new ArrayList<String>();
-            var titles = new ArrayList<String>();
-            if (spec.getLetters() != null) {
-                for (var letter : spec.getLetters()) {
-                    var text = stripHtml(letter.getBody() == null ? "" : letter.getBody());
-                    if (!text.isBlank()) {
-                        bodies.add(text);
-                        titles.add(letter.getTitle() == null ? "" : letter.getTitle());
-                    }
-                }
-            }
-            if (bodies.isEmpty()) {
-                var text = stripHtml(spec.getMailBody() == null ? "" : spec.getMailBody());
-                if (!text.isBlank()) {
-                    bodies.add(text);
-                    titles.add(spec.getTitle() == null ? "" : spec.getTitle());
-                }
-            }
-            for (var i = 0; i < bodies.size(); i += 1) {
-                nightSeq[night - 1] += 1;
-                var no = nightSeq[night - 1];
-                var row = new LinkedHashMap<String, Object>();
-                row.put("id", "gn-letter-%s-%d".formatted(night == 1 ? "n1" : "n2", no));
-                row.put("kind", "letter");
-                row.put("night", night);
-                row.put("no", no);
-                row.put("title", titles.get(i));
-                row.put("body", bodies.get(i));
-                row.put("signer", "晚安计划");
-                row.put("rarity", no % 5 == 0 ? "ultra" : (no % 2 == 0 ? "holo" : "rare"));
-                row.put("source", "PluginGoodnight/GoodnightLetter:" + task.getMetadata().getName());
-                cards.add(row);
-            }
-        }
-
-        // 2) 交换晚安：Signup.spec.wish（只读，且排除未通过/未填写）
         var exchangeSeq = new int[] {0, 0};
         for (var signup : signups) {
             var spec = signup.getSpec();
@@ -416,7 +407,6 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             if (status.contains("reject") || status.contains("fail")) {
                 continue;
             }
-            // 晚次：优先取 sentAt/创建时间排序交替，实际按报名序号轮转分到两晚
             var idx = exchangeSeq[0] + exchangeSeq[1];
             var night = idx % 2 == 0 ? 1 : 2;
             exchangeSeq[night - 1] += 1;
@@ -438,39 +428,51 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             row.put("source", "PluginGoodnight/Signup:" + signup.getMetadata().getName());
             cards.add(row);
         }
-
-        var body = new LinkedHashMap<String, Object>();
-        body.put("source", "PluginGoodnight (read-only)");
-        body.put("letterTasks", letters.size());
-        body.put("signups", signups.size());
-        body.put("count", cards.size());
-        body.put("cards", cards);
-        return body;
+        return cards;
     }
 
-    private static int nightOf(String title) {
-        var t = title == null ? "" : title;
-        return (t.contains("二") || t.contains("2")) ? 2 : 1;
-    }
-
-    private static String stripHtml(String html) {
-        if (html == null || html.isBlank()) {
-            return "";
+    /**
+     * GET /cardflip/api/my-card?email=...：按邮箱只读匹配 PluginGoodnight 报名信息。
+     * 只回 { found, card? }（card 字段与 /api/cards 完全一致），不回传邮箱或他人报名信息。
+     */
+    private Mono<ServerResponse> myCard(ServerRequest request) {
+        var email = request.queryParam("email").map(String::trim).orElse("");
+        if (email.isEmpty()) {
+            return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(Map.of("found", false));
         }
-        var text = html
-            .replaceAll("(?is)<(script|style)[^>]*>.*?</\\1>", " ")
-            .replaceAll("(?i)<br\\s*/?>", "\n")
-            .replaceAll("(?i)</(p|div|li|tr|h[1-6])>", "\n")
-            .replaceAll("<[^>]+>", " ")
-            .replace("&nbsp;", " ")
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'");
-        text = text.replaceAll("[\\t\\x0B\\f\\r]+", " ").replaceAll(" *\\n *", "\n");
-        text = text.replaceAll("\\n{3,}", "\n\n").replaceAll("[ ]{2,}", " ");
-        return text.trim();
+        return client.listAll(SignupView.class, ListOptions.builder().build(), Sort.unsorted())
+            .collectList()
+            .defaultIfEmpty(List.of())
+            .flatMap(signups -> {
+                var rows = buildExchangeCards(signups);
+                Map<String, Object> matched = null;
+                for (var signup : signups) {
+                    var spec = signup.getSpec();
+                    if (spec == null || spec.getEmail() == null
+                        || !email.equalsIgnoreCase(spec.getEmail().trim())) {
+                        continue;
+                    }
+                    var name = signup.getMetadata().getName() == null ? "" : signup.getMetadata().getName();
+                    for (var row : rows) {
+                        if (name.equals(row.get("code"))) {
+                            matched = row;
+                            break;
+                        }
+                    }
+                    if (matched != null) {
+                        break;
+                    }
+                }
+                var body = new LinkedHashMap<String, Object>();
+                body.put("found", matched != null);
+                if (matched != null) {
+                    body.put("card", matched);
+                }
+                return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(body);
+            })
+            .onErrorResume(e -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(Map.of("found", false, "error", String.valueOf(e.getMessage()))));
     }
 
     /* ---------------- 资源读取（插件 classloader） ---------------- */
