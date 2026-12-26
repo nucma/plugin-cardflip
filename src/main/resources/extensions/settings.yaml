@@ -4,68 +4,20 @@ metadata:
   name: plugin-cardflip-settings
 spec:
   forms:
-    - group: basic
+    # 所有设置已统一迁移到后台左侧栏「抽卡」管理页（/console/cardflip）。
+    # 这里故意使用独立的 manage 分组且只放说明与跳转按钮（不放任何 input 控件），
+    # 避免 Halo 原生设置表单回写覆盖 basic / copy 分组。
+    - group: manage
       label: 抽卡
       formSchema:
-        - $formkit: number
-          name: dailyDrawLimit
-          label: 每天可抽卡包次数
-          help: 0 表示不限制；默认 5。
-          value: 5
-        - $formkit: checkbox
-          name: allowDuplicates
-          label: 允许重复抽到相同卡片
-          help: 关闭时优先抽未收录的卡片，全部抽过后才可能重复。
-          value: false
-        - $formkit: text
-          name: quotaExhaustedMessage
-          label: 次数用尽提示文案
-          value: 今日抽卡次数已用完，明天再来吧。
-        # ⚠️ 这个字段必须保留（哪怕不用）：Halo 会把表单值写进 ConfigMap，
-        # 一旦从 schema 里删掉，ConfigMap 里的历史字段会导致整份配置反序列化失败 ⇒
-        # 后台「抽卡」tab 整片空白（plugin-goodnight 踩过同样的坑，见其 settings.yaml 注释）。
-        # 留空值即可，前台不再使用它。
-        - $formkit: text
-          name: pageUrl
-          label: 抽卡翻信页地址
-          help: 已停用：抽卡翻信页由主题模板「抽卡翻信」的单页提供，地址固定为 /cardflip，此项无需填写。
-          value: ""
-    - group: copy
-      label: 前台文案
-      formSchema:
-        - $formkit: text
-          name: tearHint
-          label: 卡包撕开提示
-          value: 撕开今晚的信
-        - $formkit: text
-          name: hintEnter
-          label: 拆包台手势提示
-          value: 撕开这包抽 1 封晚安信，翻开后点开可滚动读全文
-        - $formkit: text
-          name: hintZoom
-          label: 卡片放大提示
-          value: 点击卡片可放大
-        - $formkit: text
-          name: btnFlip
-          label: 翻开按钮文字
-          value: 翻开这封信
-        - $formkit: text
-          name: btnCollect
-          label: 收下按钮文字
-          value: 收下卡片
-        - $formkit: text
-          name: btnBack
-          label: 返回按钮文字
-          value: 返回陈列
-        - $formkit: text
-          name: bannerKicker
-          label: 出货横幅金色字
-          value: 2027晚安计划
-        - $formkit: text
-          name: bannerTitle
-          label: 出货横幅白色字
-          value: 点击卡片翻转
-        - $formkit: text
-          name: packTag
-          label: 卡包胶囊文字
-          value: 晚安计划
+        - $el: div
+          attrs:
+            class: cf-manage-guide
+          children: 全部设置已统一移到后台左侧栏「抽卡」页面管理，包括：每日抽卡次数、允许重复开关、前台「重置存档」开关、累计抽卡计数与清零、前台文案。原来的「抽卡」「前台文案」配置项内容与功能均已完整保留在新页面中。
+        - $el: a
+          attrs:
+            href: /console/cardflip
+            style: "display:inline-block;padding:8px 16px;border-radius:6px;background:#6d4f96;color:#fff;text-decoration:none;font-size:14px;"
+          children: 前往「抽卡」管理页 →
+        - $el: style
+          children: .cf-manage-guide{line-height:1.85;padding:14px 16px;margin-bottom:12px;border:1px solid #efe9f6;border-radius:8px;background:#faf7fd;font-size:13px;color:#4a3a6a}

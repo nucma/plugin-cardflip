@@ -1,6 +1,7 @@
 /**
  * 晚安计划 · 抽卡翻信 —— 唯一数据入口
- * 全部 28 张定稿卡片来自 ./goodnight-content.js（两晚交换晚安 10 + 官方来信 16 + 晚次主题 2）。
+ * 卡池只抽交换晚安：运行时由 /cardflip/api/cards 从 PluginGoodnight 只读拉取 wish，
+ * 官方来信不进卡池；只有接口不可用时回退 ./goodnight-content.js 的 10 张交换晚安兜底。
  * 其余字段仅控制卡包外观与稀有度光环，原仓库角色名与品牌文案已全部替换。
  */
 
@@ -12,9 +13,9 @@ export const PACK_BRAND = {
   tearHint: '◀ 撕开今晚的信 ⟶',
   footerLeft: '全国高校自媒体联盟 · 跨年特别企划 2027',
   footerRight: '每次拆 1 张晚安信',
-  microSpec: '自选卡包 · 单抽翻信 · 28 封晚安信',
-  backHeadline: '28 封定稿晚安信\n每一封，都写给今晚的你',
-  backSpec: 'GOODNIGHT PLAN · 28 LETTERS',
+  microSpec: '自选卡包 · 单抽翻信 · 晚安信',
+  backHeadline: '每一封晚安信\n都写给今晚的你',
+  backSpec: 'GOODNIGHT PLAN · LETTERS',
 };
 
 export const PACK_THEMES = [
@@ -44,7 +45,7 @@ export const MASCOT_CONFIG = {
   sweat: { x: 63.0, y: 34.0, width: 6.2 },
 };
 
-/* ---------- 卡池：只读拉取 PluginGoodnight 的真实数据（失败/为空回退内置 28 张） ---------- */
+/* ---------- 卡池：只读拉取 PluginGoodnight 的真实数据（失败/为空回退内置 10 张交换晚安） ---------- */
 async function loadRemotePool() {
   try {
     // 本文件位于 /cardflip/src/ 下，接口在 /cardflip/api/cards，故用 ../api/cards
@@ -54,7 +55,7 @@ async function loadRemotePool() {
     const cards = buildRemoteCardPool(Array.isArray(data?.cards) ? data.cards : []);
     return cards.length ? cards : null;
   } catch (err) {
-    console.warn('[cardflip] 远程卡池不可用，回退内置 28 张：', err && err.message ? err.message : err);
+    console.warn('[cardflip] 远程卡池不可用，回退内置交换晚安：', err && err.message ? err.message : err);
     return null;
   }
 }
@@ -118,65 +119,43 @@ export async function recordDraw(cardId) {
   }
 }
 
-// 4 个互斥卡包覆盖全部 28 张定稿晚安信，首页自选
+// 内置回退卡包：只覆盖内嵌的 10 张交换晚安（首页自选）；官方来信仅随远程卡池分组建包
 const BUILTIN_PACKS = [
   {
     id: 'night1-exchange',
     name: '晚安信卡包',
-    subtitle: '6 张晚安信',
+    subtitle: '全卡池 10 张等概率',
     theme: PACK_THEMES[0],
-    ids: ['n1-card-1', 'n1-card-2', 'n1-card-3', 'n1-card-4', 'n1-card-5', 'theme-night-1'],
-  },
-  {
-    id: 'night1-letters',
-    name: '晚安信卡包',
-    subtitle: '8 张晚安信',
-    theme: PACK_THEMES[1],
-    ids: ['n1-letter-1', 'n1-letter-2', 'n1-letter-3', 'n1-letter-4', 'n1-letter-5', 'n1-letter-6', 'n1-letter-7', 'n1-letter-8'],
+    ids: ['n1-card-1', 'n1-card-2', 'n1-card-3', 'n1-card-4', 'n1-card-5'],
   },
   {
     id: 'night2-exchange',
     name: '晚安信卡包',
-    subtitle: '6 张晚安信',
+    subtitle: '全卡池 10 张等概率',
     theme: PACK_THEMES[2],
-    ids: ['n2-card-1', 'n2-card-2', 'n2-card-3', 'n2-card-4', 'n2-card-5', 'theme-night-2'],
-  },
-  {
-    id: 'night2-letters',
-    name: '晚安信卡包',
-    subtitle: '8 张晚安信',
-    theme: PACK_THEMES[3],
-    ids: ['n2-letter-1', 'n2-letter-2', 'n2-letter-3', 'n2-letter-4', 'n2-letter-5', 'n2-letter-6', 'n2-letter-7', 'n2-letter-8'],
+    ids: ['n2-card-1', 'n2-card-2', 'n2-card-3', 'n2-card-4', 'n2-card-5'],
   },
 ];
 
-
-/** 按远程卡池动态分组建包：每晚分「交换晚安」「官方来信」两组，互斥覆盖全部卡 */
+/**
+ * 生成首页卡包外观：按晚次保留两款配色皮肤，但抽卡不读这里的 ids（见 main.js activePackPool 返回全 CARD_POOL），
+ * 不管点到哪个卡包，都是从全卡池严格等概率抽。
+ */
 function buildPacksFromPool(pool) {
   const packs = [];
   let cursor = 0;
+  const totalExchange = pool.filter((c) => c.kind !== 'letter').length;
   for (const night of [1, 2]) {
     const label = night === 1 ? '第一晚' : '第二晚';
     const scoped = pool.filter((c) => String(c.night || '').includes(label));
     const exchange = scoped.filter((c) => c.kind === 'exchange');
-    const letters = scoped.filter((c) => c.kind === 'letter');
     if (exchange.length) {
       packs.push({
         id: `night${night}-exchange`,
         name: '晚安信卡包',
-        subtitle: `${exchange.length} 张晚安信`,
+        subtitle: `全卡池 ${totalExchange} 张等概率`,
         theme: PACK_THEMES[cursor % PACK_THEMES.length],
         ids: exchange.map((c) => c.id),
-      });
-      cursor += 1;
-    }
-    if (letters.length) {
-      packs.push({
-        id: `night${night}-letters`,
-        name: '晚安信卡包',
-        subtitle: `${letters.length} 张晚安信`,
-        theme: PACK_THEMES[cursor % PACK_THEMES.length],
-        ids: letters.map((c) => c.id),
       });
       cursor += 1;
     }
