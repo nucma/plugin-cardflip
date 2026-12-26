@@ -2842,3 +2842,153 @@ body.gallery-open .bottom-chrome { display: none; }
 /* 「全闪测试 / 欧皇待命」开关已废除：连按钮带标签整块不显示（JS 也会把它的隔壁分隔线摘掉） */
 #luckBtn,
 .luck-switch { display: none !important; }
+
+/* 图鉴 150 张时：弹窗高度有限，grid 的 auto 行轨道会退到 min-content（约 20px），
+   后面的格子压住前面的、每格只剩顶部胶囊可见；明确按内容高度排行，每格保持 5:7 完整显示 */
+.binder-grid { grid-auto-rows: max-content; }
+
+/* 图鉴计数：卡池接口返回前保持隐藏，由 updateHud() 放开 visibility，
+   兼容旧主题模板静态写死的「0 / 28」，避免刷新先闪一下 28 再跳成真实数 */
+#binderCount { visibility: hidden; }
+
+/* 图鉴计数增长时的跳动强调：inline 元素不支持 transform，需改 inline-block */
+.binder-top .binder-top-val { display: inline-block; transform-origin: center; }
+@keyframes binderCountBump {
+  0% { transform: scale(1); }
+  30% { transform: scale(1.24); }
+  100% { transform: scale(1); }
+}
+.binder-top .binder-top-val.is-bumping { animation: binderCountBump 420ms cubic-bezier(0.22, 1, 0.36, 1); }
+@media (prefers-reduced-motion: reduce) {
+  .binder-top .binder-top-val.is-bumping { animation: none; }
+}
+
+/* ---------- 图鉴第 1 格：想抽自己的？ 按钮格（非卡片） ---------- */
+.binder-self-slot {
+  cursor: pointer;
+  text-align: center;
+  color: #f3ecff;
+  background:
+    radial-gradient(circle at 50% 38%, rgba(180, 148, 255, 0.24), transparent 70%),
+    linear-gradient(160deg, #32264f 0%, #211837 58%, #191229 100%);
+  border: 1px dashed rgba(212, 175, 90, 0.55);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 12px 24px -14px rgba(0, 0, 0, 0.6);
+  transition: translate 0.2s var(--ease-out), border-color 0.2s, box-shadow 0.2s;
+}
+.binder-self-slot:hover {
+  translate: 0 -4px;
+  border-color: rgba(212, 175, 90, 0.95);
+  box-shadow: 0 16px 30px -12px rgba(0, 0, 0, 0.72), 0 0 0 3px rgba(212, 175, 90, 0.12);
+}
+.binder-self-slot:focus-visible { outline: 2px solid #d4af5a; outline-offset: 2px; }
+.binder-self-pill {
+  align-self: flex-start;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #2b1d0c;
+  background: linear-gradient(180deg, #f5dc9a, #d4af5a);
+}
+.binder-self-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-bottom: 7px;
+  padding: 0 4px;
+}
+.binder-self-icon { width: 30px; height: 30px; color: #e5c677; }
+.binder-self-text {
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1.35;
+  letter-spacing: 0.02em;
+}
+.binder-self-foot {
+  padding: 5px 4px;
+  border-radius: 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: rgba(243, 236, 255, 0.72);
+  background: rgba(20, 14, 34, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+/* ---------- 邮箱查询弹窗（JS 动态创建挂到 body，兼容主题模板页） ---------- */
+.self-mail-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(10, 8, 18, 0.64);
+  backdrop-filter: blur(4px);
+}
+.self-mail-backdrop[hidden] { display: none !important; }
+.self-mail-dialog {
+  position: relative;
+  width: min(400px, 100%);
+  padding: 22px 22px 20px;
+  border-radius: 16px;
+  color: #f2ecff;
+  background: linear-gradient(165deg, #2a2042 0%, #1c1530 100%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 24px 60px -18px rgba(0, 0, 0, 0.75);
+  font-family: var(--font-sans, system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif);
+  text-align: left;
+}
+.self-mail-close {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(242, 236, 255, 0.8);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+.self-mail-kicker { margin: 0 0 6px; font-size: 12px; font-weight: 700; color: #e5c677; }
+.self-mail-title { margin: 0 0 8px; font-size: 17px; font-weight: 800; }
+.self-mail-desc { margin: 0 0 16px; font-size: 12.5px; line-height: 1.65; color: rgba(242, 236, 255, 0.74); }
+.self-mail-label { display: block; margin-bottom: 6px; font-size: 12px; font-weight: 600; color: rgba(242, 236, 255, 0.86); }
+.self-mail-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(12, 9, 22, 0.65);
+  color: #fff;
+  font-size: 14px;
+  outline: none;
+}
+.self-mail-input:focus { border-color: #d4af5a; }
+.self-mail-msg { min-height: 18px; margin: 8px 0 4px; font-size: 12.5px; line-height: 1.4; }
+.self-mail-msg.is-error { color: #ff9fae; font-weight: 600; }
+.self-mail-msg.is-loading { color: #e5c677; }
+.self-mail-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 12px; }
+.self-mail-btn {
+  padding: 8px 16px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+}
+.self-mail-btn.secondary { background: transparent; color: rgba(242, 236, 255, 0.85); }
+.self-mail-btn.primary { background: #d4af5a; color: #241a08; border-color: transparent; }
+.self-mail-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+/* 顶部工具簇「抽自己的」胶囊按钮（位于声音按钮 #muteBtn 前面） */
+.util-btn.util-self-btn { padding: 0 12px 0 10px; gap: 5px; font-size: 12px; font-weight: 700; }
+.util-self-btn svg { color: #e5c677; flex-shrink: 0; }
+html[data-studio-light="day"] .util-self-btn svg { color: #9b6f1a; }

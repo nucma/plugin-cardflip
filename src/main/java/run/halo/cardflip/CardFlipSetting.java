@@ -29,6 +29,8 @@ public class CardFlipSetting {
         private int dailyDrawLimit = 5;
         /** 是否允许重复抽到已收录的相同卡片。 */
         private boolean allowDuplicates = false;
+        /** 前台是否显示并允许使用「重置存档」按钮（默认允许，兼容原有行为）。 */
+        private boolean allowResetArchive = true;
         /** 当天次数用尽后的提示文案。 */
         private String quotaExhaustedMessage = "今日抽卡次数已用完，明天再来吧。";
         /**
@@ -43,6 +45,8 @@ public class CardFlipSetting {
         public void setDailyDrawLimit(int v) { this.dailyDrawLimit = v; }
         public boolean isAllowDuplicates() { return allowDuplicates; }
         public void setAllowDuplicates(boolean v) { this.allowDuplicates = v; }
+        public boolean isAllowResetArchive() { return allowResetArchive; }
+        public void setAllowResetArchive(boolean v) { this.allowResetArchive = v; }
         public String getQuotaExhaustedMessage() { return quotaExhaustedMessage; }
         public void setQuotaExhaustedMessage(String v) { this.quotaExhaustedMessage = v; }
         public String getPageUrl() { return pageUrl; }

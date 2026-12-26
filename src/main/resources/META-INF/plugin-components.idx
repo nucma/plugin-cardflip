@@ -3,3 +3,5 @@ run.halo.cardflip.CardFlipPlugin
 run.halo.cardflip.CardFlipRouter
 run.halo.cardflip.CardFlipSetting
 run.halo.cardflip.CardFlipDrawStore
+run.halo.cardflip.CardFlipStatsStore
+run.halo.cardflip.CardFlipAdminEndpoint

@@ -68,6 +68,29 @@ public class CardFlipDrawStore {
         return key.startsWith("v2|" + today() + "|");
     }
 
+    /** 今日全站已记录抽卡总条数（供后台统计页辅助展示；与累计计数分开）。 */
+    public Mono<Integer> todayDrawTotal() {
+        String prefix = "v2|" + today() + "|";
+        return readAll().map(all -> {
+            int sum = 0;
+            for (var entry : all.entrySet()) {
+                if (entry.getKey() == null || !entry.getKey().startsWith(prefix)) {
+                    continue;
+                }
+                String raw = entry.getValue();
+                if (raw == null || raw.isBlank()) continue;
+                try {
+                    List<String> list = MAPPER.readValue(raw,
+                        MAPPER.getTypeFactory().constructCollectionType(List.class, String.class));
+                    if (list != null) sum += list.size();
+                } catch (Exception ignore) {
+                    // 跳过坏记录
+                }
+            }
+            return sum;
+        });
+    }
+
     /** 删除指定 identity 当天的抽卡记录（供本地验收后的测试数据清理用）。 */
     public Mono<Void> purgeIdentities(List<String> identities) {
         var keys = identities.stream().map(CardFlipDrawStore::keyOf).toList();
