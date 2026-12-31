@@ -3,11 +3,11 @@ kind: Plugin
 metadata:
   name: PluginCardFlip
 spec:
-  version: 1.2.1
+  version: 1.2.2
   requires: ">=2.27.0"
   author:
-    name: nucma
-    website: https://nucma.cn
+    name: NUCMA
+    website: https://github.com/nucma
   logo: logo.svg
   displayName: "cardflip"
   description: "cardflip 抽卡翻信互动页：卡包半圆陈列、单抽翻牌。数据只读来自 PluginGoodnight 的晚安信与交换晚安，不修改其任何数据。"
