@@ -1,6 +1,25 @@
 apiVersion: v1alpha1
 kind: Role
 metadata:
+  name: role-template-cardflip-anonymous
+  labels:
+    halo.run/hidden: "true"
+    halo.run/role-template: "true"
+    rbac.authorization.halo.run/aggregate-to-anonymous: "true"
+  annotations:
+    rbac.authorization.halo.run/module: "cardflip"
+    rbac.authorization.halo.run/display-name: "抽卡公开访问"
+rules:
+  # 抽卡上报与查本人卡（POST /apis/api.plugin.halo.run/v1alpha1/plugins/PluginCardFlip/...）
+  # 匿名可调用，但服务端按 IP 限流、校验卡池并严格校验每日额度
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/records", "plugins/my-card" ]
+    resourceNames: [ "PluginCardFlip" ]
+    verbs: [ "create" ]
+---
+apiVersion: v1alpha1
+kind: Role
+metadata:
   name: role-template-cardflip-manage
   labels:
     halo.run/role-template: "true"

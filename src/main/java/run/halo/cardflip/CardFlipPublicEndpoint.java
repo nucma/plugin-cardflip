@@ -6,6 +6,7 @@ import org.springframework.web.reactive.function.server.RouterFunctions;
 import org.springframework.web.reactive.function.server.ServerResponse;
 import run.halo.app.core.extension.endpoint.CustomEndpoint;
 import run.halo.app.extension.GroupVersion;
+import run.halo.app.plugin.ApiVersion;
 
 /**
  * 抽卡上报的公开接口（Halo 插件 CustomEndpoint 约定）。
@@ -20,6 +21,7 @@ import run.halo.app.extension.GroupVersion;
  * 最终地址：{@code POST /apis/api.plugin.halo.run/v1alpha1/plugins/PluginCardFlip/records}。</p>
  */
 @Component
+@ApiVersion("api.plugin.halo.run/v1alpha1")
 public class CardFlipPublicEndpoint implements CustomEndpoint {
 
     private final CardFlipRouter router;
@@ -33,6 +35,7 @@ public class CardFlipPublicEndpoint implements CustomEndpoint {
         // 路由路径里要带插件名：Halo 拼成 /apis/{groupVersion}{path}
         return RouterFunctions.route()
             .POST("/plugins/PluginCardFlip/records", router::record)
+            .POST("/plugins/PluginCardFlip/my-card", router::myCard)
             .build();
     }
 

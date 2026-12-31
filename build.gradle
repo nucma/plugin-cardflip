@@ -3,7 +3,7 @@ plugins {
 }
 
 group = 'run.halo.cardflip'
-version = '1.2.1'
+version = '1.2.2'
 
 repositories {
     maven { url = 'https://maven.aliyun.com/repository/public' }
@@ -13,6 +13,10 @@ repositories {
 dependencies {
     implementation platform('run.halo.tools.platform:plugin:2.27.1')
     compileOnly 'run.halo.app:api'
+
+    testImplementation 'run.halo.app:api'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
 java {
@@ -29,7 +33,7 @@ tasks.withType(JavaCompile).configureEach {
 
 jar {
     archiveBaseName = 'plugin-cardflip'
-    archiveVersion = '1.2.1'
+    archiveVersion = '1.2.2'
     manifest {
         attributes(
             'Plugin-Main-Class': 'run.halo.app.plugin.BasePlugin',

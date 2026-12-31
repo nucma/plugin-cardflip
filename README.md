@@ -1,5 +1,7 @@
 # plugin-cardflip
 
+> **已并入 `plugin-goodnight`（0.0.60 起）**：抽卡翻信的后端、静态资源、后台管理页与权限已迁移到晚安插件，本仓库仅保留历史源码与旧版本记录；新部署请直接安装 `plugin-goodnight`，无需再安装本插件。
+
 Halo 2.27+ 插件：`cardflip` 抽卡翻信互动页的数据与静态资源后端。
 
 ## 功能
@@ -18,10 +20,10 @@ Halo 2.27+ 插件：`cardflip` 抽卡翻信互动页的数据与静态资源后�
 
 | 接口 | 用途 |
 |---|---|
-| `GET /cardflip/api/record` | 前台抽卡上报（不拦截 CSRF） |
-| `POST /apis/api.plugin.halo.run/v1alpha1/plugins/PluginCardFlip/records` | 标准记录写入入口 |
-| `GET /cardflip/api/settings-raw` | 设置诊断（Jackson 合法 JSON） |
-| `GET /cardflip/api/settings-rebuild` | 按两组默认值重建设置 |
+| `GET /cardflip/api/cards` | 只读卡池（仅已确认公开 `SENT` 的交换晚安，不含报名 UUID） |
+| `GET /cardflip/api/state` | 当前身份抽卡规则与当天已用额度 |
+| `POST /apis/api.plugin.halo.run/v1alpha1/plugins/PluginCardFlip/records` | 抽卡上报（服务端按 IP 校验额度、卡池与幂等键） |
+| `POST /apis/api.plugin.halo.run/v1alpha1/plugins/PluginCardFlip/my-card` | 按邮箱查本人卡（邮箱走请求体，限流） |
 
 ## 版本
 

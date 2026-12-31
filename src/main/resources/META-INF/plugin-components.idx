@@ -5,3 +5,4 @@ run.halo.cardflip.CardFlipSetting
 run.halo.cardflip.CardFlipDrawStore
 run.halo.cardflip.CardFlipStatsStore
 run.halo.cardflip.CardFlipAdminEndpoint
+run.halo.cardflip.CardFlipPublicEndpoint

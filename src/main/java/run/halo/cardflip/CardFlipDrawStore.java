@@ -18,24 +18,15 @@ import run.halo.app.extension.ReactiveExtensionClient;
 import reactor.core.publisher.Mono;
 
 /**
- * 抽卡记录存储：把「设备/IP → 当天已抽卡」写到插件 ConfigMap 的 draw 键。
+ * 抽卡记录存储：把「身份 → 当天已抽卡」写到插件 ConfigMap 的 draw 键。
  *
- * <p>key = {@code date|identity}，identity 优先取客户端设备标识（deviceId），
- * 其次取 IP（设备 + IP 双保险）。value = 当天已抽卡片 id 列表（JSON 数组）。</p>
+ * <p>身份由服务端从客户端 IP 归一并哈希生成，不接受客户端自报 device 决定额度。
+ * 读失败时向上传播而不是返回空表，避免一次瞬时错误清空当天记录。</p>
  */
 @Component
 public class CardFlipDrawStore {
 
-    /**
-     * 抽卡记录单独放一个 ConfigMap。
-     *
-     * <p>⚠️ 不能拿 {@code plugin-cardflip-configmap} 来存记录：那是插件配置（plugin.yaml 的
-     * configMapName），后台「设置 → 保存」走 json-config 接口会<b>整份替换</b>该 ConfigMap 的
-     * data —— 记录会被一次保存全部清空。两者必须分开。</p>
-     */
     public static final String CONFIG_MAP_NAME = "cardflip-draw-records";
-
-    /** ConfigMap 里存抽卡记录的键名。 */
     public static final String DRAW_KEY = "draw";
 
     private static final Logger log = LoggerFactory.getLogger(CardFlipDrawStore.class);
@@ -49,23 +40,23 @@ public class CardFlipDrawStore {
     private static final ObjectMapper MAPPER = new ObjectMapper()
         .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
 
-    /** 当天日期（Asia/Shanghai）。 */
+    /** 单次写入结果；quotaExhausted / duplicate 时不会落盘。 */
+    public record DrawResult(List<String> drawn, boolean quotaExhausted, boolean duplicate) {
+        public static DrawResult empty() {
+            return new DrawResult(List.of(), false, false);
+        }
+    }
+
     private static String today() {
         return LocalDate.now(ZoneId.of("Asia/Shanghai")).toString();
     }
 
-    /**
-     * 记录键格式：{@code v2|日期|identity}。
-     * <p>带 v2 前缀是为了让旧格式的记录（以及任何测试身份）在下一次写入时被清理掉，
-     * 避免历史脏数据一直躺在插件 ConfigMap 里。</p>
-     */
     private static String keyOf(String identity) {
         return "v2|" + today() + "|" + identity;
     }
 
-    /** 只保留「今天 + v2 格式」的记录；历史日期与旧格式（以及测试身份）一律清掉。 */
     private static boolean isCurrentKey(String key) {
-        return key.startsWith("v2|" + today() + "|");
+        return key != null && key.startsWith("v2|" + today() + "|");
     }
 
     /** 今日全站已记录抽卡总条数（供后台统计页辅助展示；与累计计数分开）。 */
@@ -77,96 +68,86 @@ public class CardFlipDrawStore {
                 if (entry.getKey() == null || !entry.getKey().startsWith(prefix)) {
                     continue;
                 }
-                String raw = entry.getValue();
-                if (raw == null || raw.isBlank()) continue;
-                try {
-                    List<String> list = MAPPER.readValue(raw,
-                        MAPPER.getTypeFactory().constructCollectionType(List.class, String.class));
-                    if (list != null) sum += list.size();
-                } catch (Exception ignore) {
-                    // 跳过坏记录
-                }
+                sum += parseList(entry.getValue()).size();
             }
             return sum;
         });
     }
 
-    /** 删除指定 identity 当天的抽卡记录（供本地验收后的测试数据清理用）。 */
-    public Mono<Void> purgeIdentities(List<String> identities) {
-        var keys = identities.stream().map(CardFlipDrawStore::keyOf).toList();
-        return readAll().flatMap(all -> {
-            keys.forEach(all::remove);
-            return writeAll(all);
-        });
-    }
-
-    /** 读取某 identity 当天已抽卡片 id 列表。 */
+    /** 读取某 identity 当天已抽卡片 id 列表。读失败不吞错，避免把额度误判为 0。 */
     public Mono<List<String>> drawnToday(String identity) {
         if (identity == null || identity.isBlank()) {
             return Mono.just(List.of());
         }
         final String key = keyOf(identity);
-        return readAll().map(all -> {
-            var raw = all.get(key);
-            if (raw == null || raw.isBlank()) {
-                return new ArrayList<String>();
-            }
-            try {
-                java.util.List<String> list = MAPPER.readValue(raw,
-                    MAPPER.getTypeFactory().constructCollectionType(List.class, String.class));
-                return list == null ? new ArrayList<String>() : new ArrayList<String>(list);
-            } catch (Exception e) {
-                log.warn("解析抽卡记录失败（按空处理）: {}", e.toString());
-                return new ArrayList<String>();
-            }
-        });
+        return readAll().map(all -> parseList(all.get(key)));
     }
 
-    /** 追加一次抽卡记录（卡片 id）。并发写 ConfigMap 会 409，冲突时重试（重新读→重算→重写）。 */
-    public Mono<Void> recordDraw(String identity, String cardId) {
-        return recordWithRetry(identity, cardId, 0);
+    /**
+     * 原子读-改-写记录一次抽卡；冲突时重新读取并重算。
+     * 每日额度与不允许重复均由服务端在同一快照内校验。
+     */
+    public Mono<DrawResult> recordDraw(String identity, String cardId,
+                                       int dailyDrawLimit, boolean allowDuplicates) {
+        return recordWithRetry(identity, cardId, dailyDrawLimit, allowDuplicates, 0);
     }
 
-    private Mono<Void> recordWithRetry(String identity, String cardId, int attempt) {
+    private Mono<DrawResult> recordWithRetry(String identity, String cardId,
+                                             int dailyDrawLimit, boolean allowDuplicates,
+                                             int attempt) {
         if (identity == null || identity.isBlank()) {
-            return Mono.empty();
+            return Mono.just(DrawResult.empty());
         }
         final String key = keyOf(identity);
-        return drawnToday(identity).flatMap(existing -> {
-            existing.add(cardId);
-            return readAll().flatMap(all -> {
-                try {
-                    all.put(key, MAPPER.writeValueAsString(existing));
-                } catch (Exception e) {
-                    return Mono.<Void>error(e);
-                }
-                return writeAll(all);
-            });
+        return readAll().flatMap(all -> {
+            List<String> existing = parseList(all.get(key));
+            if (dailyDrawLimit > 0 && existing.size() >= dailyDrawLimit) {
+                return Mono.just(new DrawResult(existing, true, false));
+            }
+            if (!allowDuplicates && existing.contains(cardId)) {
+                return Mono.just(new DrawResult(existing, false, true));
+            }
+            List<String> updated = new ArrayList<>(existing);
+            updated.add(cardId);
+            try {
+                all.put(key, MAPPER.writeValueAsString(updated));
+            } catch (Exception e) {
+                return Mono.error(e);
+            }
+            return writeAll(all).thenReturn(new DrawResult(updated, false, false));
         }).onErrorResume(e -> attempt < 3
             ? Mono.delay(Duration.ofMillis(60L * (attempt + 1)))
-                .then(recordWithRetry(identity, cardId, attempt + 1))
+                .then(recordWithRetry(identity, cardId, dailyDrawLimit, allowDuplicates, attempt + 1))
             : Mono.error(e));
     }
 
+    private static List<String> parseList(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return new ArrayList<>();
+        }
+        try {
+            List<String> list = MAPPER.readValue(raw,
+                MAPPER.getTypeFactory().constructCollectionType(List.class, String.class));
+            return list == null ? new ArrayList<>() : new ArrayList<>(list);
+        } catch (Exception e) {
+            log.warn("解析抽卡记录失败（按空处理）: {}", e.toString());
+            return new ArrayList<>();
+        }
+    }
+
     private Mono<Map<String, String>> readAll() {
-        Map<String, String> empty = new HashMap<String, String>();
         return client.fetch(ConfigMap.class, CONFIG_MAP_NAME)
             .map(cm -> {
-                Map<String, String> m = cm.getData() == null
-                    ? new HashMap<String, String>() : new HashMap<String, String>(cm.getData());
-                return m;
+                Map<String, String> data = cm.getData() == null
+                    ? new HashMap<>() : new HashMap<>(cm.getData());
+                return data;
             })
-            .defaultIfEmpty(empty)
-            .onErrorReturn(empty);
+            .defaultIfEmpty(new HashMap<String, String>());
     }
 
     private Mono<Void> writeAll(Map<String, String> data) {
-        // 清理：只保留今天 + 前端设备标识的记录（历史日期 / IP 兜底 / 测试身份一律丢弃）
+        // 只保留今天 + v2 格式的记录；历史日期一律丢弃
         data.keySet().removeIf(key -> !isCurrentKey(key));
-        // 注意：不要在 update 之后接 .then()——它会把 Mono 变成「空」，
-        // 于是外层 switchIfEmpty 每次都走 create 分支 ⇒ 报「检测到有重复的名称」，
-        // 而数据其实早已写入（前端收到 400 就以为上报失败）。
-        // 正确写法：switchIfEmpty 挂在 Mono<Extension> 上，.then() 放到最后。
         return client.fetch(ConfigMap.class, CONFIG_MAP_NAME)
             .flatMap(existing -> {
                 existing.setData(data);
