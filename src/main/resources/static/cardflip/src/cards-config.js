@@ -97,17 +97,19 @@ export async function loadDrawState() {
   }
 }
 
-/** 上报一次抽卡（扣减每日额度）；无后端时静默忽略。返回最新 state 或 null。 */
+/** 上报一次抽卡（扣减每日额度）；走 /apis 前缀 POST 端点，避开 CSRF 拦截与 GET 副作用。 */
 export async function recordDraw(cardId) {
-  const device = deviceId();
-  // Halo 的 Spring Security CSRF filter 只拦 POST/PUT/PATCH/DELETE，
-  // 自定义路由 POST /cardflip/api/record 会被拦成 403 ⇒ 每日额度永远扣不上。
-  // 因此上报走 GET（不拦截）：GET /cardflip/api/record?device=..&cardId=..
-  const url = new URL('../api/record', import.meta.url);
-  url.searchParams.set('device', device);
-  url.searchParams.set('cardId', cardId);
+  const url = new URL('/apis/api.plugin.halo.run/v1alpha1/plugins/PluginCardFlip/records', location.origin);
+  const nonce = (globalThis.crypto && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   try {
-    const res = await fetch(url, { headers: { accept: 'application/json' }, cache: 'no-store' });
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { accept: 'application/json', 'content-type': 'application/json' },
+      body: JSON.stringify({ cardId, nonce }),
+      cache: 'no-store',
+    });
     if (!res.ok) {
       console.warn('[cardflip] 抽卡上报失败：HTTP', res.status);
       return null;

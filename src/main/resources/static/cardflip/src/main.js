@@ -2457,9 +2457,13 @@ async function submitSelfMail() {
   selfMailMsg.textContent = '正在查询报名信息…';
   selfMailMsg.className = 'self-mail-msg is-loading';
   try {
-    const url = new URL('../api/my-card', import.meta.url);
-    url.searchParams.set('email', email);
-    const res = await fetch(url, { headers: { accept: 'application/json' }, cache: 'no-store' });
+    const url = new URL('/apis/api.plugin.halo.run/v1alpha1/plugins/PluginCardFlip/my-card', location.origin);
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { accept: 'application/json', 'content-type': 'application/json' },
+      body: JSON.stringify({ email }),
+      cache: 'no-store',
+    });
     const data = res.ok ? await res.json() : null;
     const row = data && data.found && data.card ? data.card : null;
     const def = row ? CARD_BY_ID.get(row.id) : null;

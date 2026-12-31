@@ -11,13 +11,8 @@ spec:
       label: 抽卡
       formSchema:
         - $el: div
-          attrs:
-            class: cf-manage-guide
           children: 全部设置已统一移到后台左侧栏「抽卡」页面管理，包括：每日抽卡次数、允许重复开关、前台「重置存档」开关、累计抽卡计数与清零、前台文案。原来的「抽卡」「前台文案」配置项内容与功能均已完整保留在新页面中。
         - $el: a
           attrs:
             href: /console/cardflip
-            style: "display:inline-block;padding:8px 16px;border-radius:6px;background:#6d4f96;color:#fff;text-decoration:none;font-size:14px;"
           children: 前往「抽卡」管理页 →
-        - $el: style
-          children: .cf-manage-guide{line-height:1.85;padding:14px 16px;margin-bottom:12px;border:1px solid #efe9f6;border-radius:8px;background:#faf7fd;font-size:13px;color:#4a3a6a}
