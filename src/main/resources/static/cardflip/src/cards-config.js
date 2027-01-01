@@ -67,31 +67,41 @@ export const CARD_POOL = remotePool || GOODNIGHT_CARD_POOL;
 
 /* ---------- 抽卡规则与额度（后端 /api/state，前端回退默认） ---------- */
 const DEVICE_KEY = 'cardflip.deviceId';
+let memoryDeviceId = null;
 
-/** 客户端设备标识：首次生成 UUID 存 localStorage（设备 + 服务端 IP 双保险）。 */
+function newDeviceId() {
+  if (globalThis.crypto && typeof crypto.randomUUID === 'function') {
+    return 'dev-' + crypto.randomUUID();
+  }
+  return 'dev-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+}
+
+/** 客户端设备标识：优先 crypto.randomUUID 并持久化；localStorage 不可用时同会话内缓存同一 ID。 */
 export function deviceId() {
+  if (memoryDeviceId) return memoryDeviceId;
   try {
     let id = localStorage.getItem(DEVICE_KEY);
     if (!id) {
-      id = 'dev-' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+      id = newDeviceId();
       localStorage.setItem(DEVICE_KEY, id);
     }
+    memoryDeviceId = id;
     return id;
   } catch {
-    return 'dev-' + Math.random().toString(36).slice(2, 10);
+    memoryDeviceId = newDeviceId();
+    return memoryDeviceId;
   }
 }
 
-/** 读取抽卡规则（失败/无后端时回退：不限次、可重复）。 */
+/** 读取抽卡规则；失败返回 null（调用方须 fail-closed 禁用抽卡，不得视作不限次）。 */
 export async function loadDrawState() {
   try {
-    // 必须带 device：服务端按 device（回退 IP）统计额度，
-    // 不带的话查的是 IP 的额度，而上报记在 device 上 ⇒ 永远显示没用完
+    // 额度身份由服务端 IP / 登录账号归一，不接受客户端自报 device。
     const url = new URL('../api/state', import.meta.url);
-    url.searchParams.set('device', deviceId());
     const res = await fetch(url, { headers: { accept: 'application/json' }, cache: 'no-store' });
     if (!res.ok) return null;
-    return await res.json();
+    const data = await res.json();
+    return data && typeof data.dailyDrawLimit !== 'undefined' ? data : null;
   } catch {
     return null;
   }
