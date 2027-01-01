@@ -39,9 +39,15 @@ const displayTotal = ref(0);
 const todayDrawCount = ref(0);
 const serverAllowReset = ref(true);
 const updatedAt = ref("");
+const statsStatus = ref("ok");
+const statsNotice = ref("");
+const statsUnknown = computed(() => statsStatus.value !== "ok");
 const autoRefresh = ref(true);
 const resetting = ref(false);
 const showResetConfirm = ref(false);
+// 时序/版本守卫：慢返回的自动刷新不得覆盖更新的本地保存状态
+let statsRequestSeq = 0;
+let localMutationSeq = 0;
 
 let animRaf: number | null = null;
 function animateTotalTo(target: number) {
@@ -64,12 +70,21 @@ function animateTotalTo(target: number) {
   animRaf = requestAnimationFrame(tick);
 }
 
-watch(totalDrawCount, (v) => animateTotalTo(v));
+watch(totalDrawCount, (v) => {
+  if (v < 0) {
+    if (animRaf !== null) cancelAnimationFrame(animRaf);
+    animRaf = null;
+    displayTotal.value = 0;
+    return;
+  }
+  animateTotalTo(v);
+});
 
 // ===== 设置表单（与晚安计划后台一致：改完后点「保存设置」统一生效） =====
 const settingsLoading = ref(false);
 const savingSettings = ref(false);
 const savedSnapshot = ref("");
+const savedDailyLimit = ref(5);
 
 const form = reactive({
   dailyDrawLimit: 5 as number,
@@ -89,10 +104,24 @@ const form = reactive({
 
 const isDirty = computed(() => JSON.stringify({ ...form }) !== savedSnapshot.value);
 
+function parseValidDailyLimit(raw: any): number | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0 || n > 100000) return null;
+  return n;
+}
+
 function applyFormFromServer(basic: any, copy: any) {
   if (basic) {
-    form.dailyDrawLimit = Number(basic.dailyDrawLimit ?? 5);
-    if (Number.isNaN(form.dailyDrawLimit) || form.dailyDrawLimit < 0) form.dailyDrawLimit = 0;
+    const parsed = parseValidDailyLimit(basic.dailyDrawLimit);
+    if (parsed !== null) {
+      form.dailyDrawLimit = parsed;
+      savedDailyLimit.value = parsed;
+    } else {
+      // 非法服务端值回退到上一次有效值，绝不置 0（0 = 不限次）
+      form.dailyDrawLimit = savedDailyLimit.value;
+      Toast.warning("每日抽卡次数数据异常，已保留原值");
+    }
     form.allowDuplicates = basic.allowDuplicates === true;
     form.allowResetArchive = basic.allowResetArchive !== false;
     form.quotaExhaustedMessage = String(basic.quotaExhaustedMessage || "今日抽卡次数已用完，明天再来吧。");
@@ -117,21 +146,30 @@ function formatTime(raw: string) {
 }
 
 async function fetchStats(silent = false) {
+  // 手动刷新视为一次本地状态变更；自动刷新若与保存并发，慢返回不得覆盖新值
+  if (!silent) localMutationSeq++;
+  const requestSeq = ++statsRequestSeq;
+  const mutationSeq = localMutationSeq;
   if (!silent) statsLoading.value = true;
   try {
     const { data } = await axiosInstance.get(`${BASE}/draw-stats`);
+    if (requestSeq !== statsRequestSeq || mutationSeq !== localMutationSeq) return;
     if (data && typeof data.totalDrawCount !== "undefined") {
-      totalDrawCount.value = Number(data.totalDrawCount || 0);
+      const n = Number(data.totalDrawCount);
+      const valid = Number.isFinite(n) && n >= 0;
+      totalDrawCount.value = valid ? n : -1;
+      statsStatus.value = data.statsStatus || (valid ? "ok" : "read_error");
+      statsNotice.value = data.error || (valid ? "" : "累计统计读取异常，已保留未知状态而非 0");
       todayDrawCount.value = Number(data.todayDrawCount || 0);
       serverAllowReset.value = data.allowResetArchive !== false;
       updatedAt.value = data.updatedAt || "";
     }
   } catch (e: any) {
-    if (!silent) {
+    if (requestSeq === statsRequestSeq && mutationSeq === localMutationSeq && !silent) {
       Toast.error("读取统计失败：" + (e?.response?.data?.error || e?.message || "请稍后重试"));
     }
   } finally {
-    if (!silent) statsLoading.value = false;
+    if (requestSeq === statsRequestSeq && !silent) statsLoading.value = false;
   }
 }
 
@@ -150,11 +188,17 @@ async function fetchSettings() {
 
 async function saveAllSettings() {
   if (savingSettings.value) return;
+  const parsedLimit = parseValidDailyLimit(form.dailyDrawLimit);
+  if (parsedLimit === null) {
+    form.dailyDrawLimit = savedDailyLimit.value;
+    Toast.warning("每天可抽卡包次数必须是不超过 100000 的非负整数，已回退原值");
+    return;
+  }
   savingSettings.value = true;
   try {
     const payload = {
       basic: {
-        dailyDrawLimit: Math.max(0, Number(form.dailyDrawLimit) || 0),
+        dailyDrawLimit: parsedLimit,
         allowDuplicates: form.allowDuplicates,
         allowResetArchive: form.allowResetArchive,
         quotaExhaustedMessage: form.quotaExhaustedMessage,
@@ -174,6 +218,7 @@ async function saveAllSettings() {
     const { data } = await axiosInstance.put(`${BASE}/settings`, payload, {
       headers: { "Content-Type": "application/json" },
     });
+    localMutationSeq++;
     applyFormFromServer(data?.basic, data?.copy);
     serverAllowReset.value = form.allowResetArchive;
     Toast.success("设置已保存，前台刷新页面后生效");
@@ -196,6 +241,9 @@ async function resetCounterNow() {
   resetting.value = true;
   try {
     await axiosInstance.delete(`${BASE}/draw-stats`);
+    localMutationSeq++;
+    statsStatus.value = "ok";
+    statsNotice.value = "";
     totalDrawCount.value = 0;
     showResetConfirm.value = false;
     await fetchStats(true);
@@ -234,7 +282,7 @@ onBeforeUnmount(() => {
       <div class="cf-stat">
         <div class="cf-stat-icon cf-stat-purple">✦</div>
         <div class="cf-stat-body">
-          <div class="cf-stat-num">{{ displayTotal.toLocaleString() }}</div>
+          <div class="cf-stat-num">{{ statsUnknown ? "未知" : displayTotal.toLocaleString() }}</div>
           <div class="cf-stat-label">累计抽卡次数</div>
         </div>
       </div>
@@ -280,8 +328,9 @@ onBeforeUnmount(() => {
       <div class="cf-overview-grid">
         <div class="cf-overview-card cf-counter-main">
           <span>累计用户抽卡总次数</span>
-          <strong class="cf-big-number">{{ displayTotal.toLocaleString() }}</strong>
-          <small>最后变动：{{ formatTime(updatedAt) }} · 保存在服务端，不受用户重置存档或清缓存影响</small>
+          <strong class="cf-big-number">{{ statsUnknown ? "未知" : displayTotal.toLocaleString() }}</strong>
+          <small v-if="statsNotice" class="cf-stat-warn">{{ statsNotice }}</small>
+          <small v-else>最后变动：{{ formatTime(updatedAt) }} · 保存在服务端，不受用户重置存档或清缓存影响</small>
         </div>
         <div class="cf-overview-card">
           <span>今日已记录抽卡</span>
@@ -312,7 +361,7 @@ onBeforeUnmount(() => {
 
       <p class="cf-help" style="margin-top:16px">
         统计口径：每次拆包产生有效抽卡（未被每日限额拦截）时服务端累加 1；通过邮箱查询「抽自己的」专属信不计入。
-        首次升级到带统计的版本时，会自动把今日已记录抽卡作为初始基数计入一次；手动清零后不会再自动回填。
+        仅在确认从未初始化（无统计 ConfigMap 且无 stats key）时自动回填一次今日已抽基数；手动清零或检测到数据损坏时绝不回填，损坏原值会保留并告警。
       </p>
     </section>
 
@@ -440,6 +489,7 @@ onBeforeUnmount(() => {
 .cf-overview-card small { font-size: 11px; color: #9a8fae; line-height: 1.5; }
 .cf-counter-main strong.cf-big-number { font-size: 44px; font-weight: 750; color: #6d4f96; line-height: 1.15;
   font-variant-numeric: tabular-nums; letter-spacing: -.5px; }
+.cf-stat-warn { color: #c96f52; font-weight: 600; }
 
 .cf-divider { height: 1px; background: #efe9f6; margin: 20px 0; }
 .cf-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }

@@ -1,8 +1,12 @@
 package run.halo.cardflip;
 
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -11,6 +15,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.Sort;
 import org.springframework.http.CacheControl;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.server.HandlerFunction;
@@ -19,6 +24,7 @@ import org.springframework.web.reactive.function.server.RouterFunctions;
 import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 import run.halo.app.extension.AbstractExtension;
 import run.halo.app.extension.GVK;
 import run.halo.app.extension.ListOptions;
@@ -35,7 +41,8 @@ import run.halo.app.extension.ReactiveExtensionClient;
  * </ul>
  *
  * <p>写操作统一走 {@link CardFlipPublicEndpoint} 的 {@code /apis/...} 前缀 POST 路由，
- * 避免 GET 副作用与 Spring Security CSRF 拦截；额度身份由服务端 IP 归一，不接受客户端自报 device。</p>
+ * 避免 GET 副作用与 Spring Security CSRF 拦截；额度身份由服务端 IP（及可选登录账号）归一，
+ * 不接受客户端自报 device。PluginGoodnight 缺失/停用时只读接口优雅降级而不返回 500。</p>
  */
 @Component
 public class CardFlipRouter implements RouterFunction<ServerResponse> {
@@ -63,11 +70,23 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
         Map.entry("otf", MediaType.valueOf("font/otf"))
     );
 
-    /** 简单固定窗口限流：记录与查本人卡各一个桶，防脚本高频刷取。 */
+    /** 报名卡池短时缓存，避免每次请求全量扫 Signup；上限 15 秒。 */
+    private static final Duration SIGNUP_CACHE_TTL = Duration.ofSeconds(15);
+    private volatile SignupCache signupCache;
+    /** 静态资源内容与 ETag 缓存，避免重复 readAllBytes。 */
+    private final Map<String, CachedAsset> assetCache = new ConcurrentHashMap<>();
+
+    /** 简单固定窗口限流：各接口按 IP 分桶，防脚本高频刷取。 */
     private final Map<String, RateWindow> rateWindows = new ConcurrentHashMap<>();
-    /** 幂等键去重：已受理的 nonce 5 分钟内不重复记账。 */
-    private final Map<String, Long> seenNonces = new ConcurrentHashMap<>();
-    private static final long NONCE_TTL_MS = 5L * 60L * 1000L;
+
+    private record SignupCache(List<SignupView> signups, long expiresAt) {
+        boolean isValid() {
+            return System.currentTimeMillis() < expiresAt;
+        }
+    }
+
+    private record CachedAsset(byte[] bytes, String etag) {
+    }
 
     private static final class RateWindow {
         private final long start = System.currentTimeMillis();
@@ -94,7 +113,6 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
 
     public CardFlipRouter(ReactiveExtensionClient client, CardFlipSetting setting, CardFlipDrawStore drawStore,
                           CardFlipStatsStore statsStore) {
-        LoggerFactory.getLogger(CardFlipRouter.class).info("CardFlipRouter bean created");
         this.client = client;
         this.setting = setting;
         this.drawStore = drawStore;
@@ -124,50 +142,108 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
         while (relative.startsWith("/")) {
             relative = relative.substring(1);
         }
-        if (relative.isEmpty() || "index.html".equals(relative)) {
-            return ServerResponse.notFound().build();
-        }
-        if (relative.contains("..") || relative.contains("\\")) {
+        if (relative.isEmpty() || "index.html".equals(relative) || !isSafeRelativePath(relative)) {
             return ServerResponse.notFound().build();
         }
         final var rel = relative;
         final var mediaType = mediaTypeOf(rel);
-        return Mono.fromCallable(() -> {
-                if (MediaType.TEXT_HTML.equals(mediaType)) {
-                    return readText(BASE_DIR + rel).getBytes(StandardCharsets.UTF_8);
+        return Mono.fromCallable(() -> loadAsset(BASE_DIR + rel))
+            .subscribeOn(Schedulers.boundedElastic())
+            .flatMap(asset -> {
+                String ifNoneMatch = request.headers().firstHeader("If-None-Match");
+                if (ifNoneMatch != null && ifNoneMatch.contains(asset.etag())) {
+                    return ServerResponse.status(HttpStatus.NOT_MODIFIED)
+                        .eTag(asset.etag())
+                        .cacheControl(CacheControl.maxAge(Duration.ofHours(1)).cachePublic())
+                        .build();
                 }
-                return readBytes(BASE_DIR + rel);
+                return ServerResponse.ok()
+                    .contentType(mediaType)
+                    .eTag(asset.etag())
+                    .cacheControl(CacheControl.maxAge(Duration.ofHours(1)).cachePublic())
+                    .bodyValue(asset.bytes());
             })
-            .flatMap(bytes -> ServerResponse.ok()
-                .contentType(mediaType)
-                .cacheControl(CacheControl.noCache())
-                .bodyValue(bytes))
             .onErrorResume(e -> ServerResponse.notFound().build());
+    }
+
+    /** 规范化路径后校验前缀，拒绝字面与编码的 ../、反斜杠、NUL 等穿越变体。 */
+    static boolean isSafeRelativePath(String rawRelative) {
+        if (rawRelative == null || rawRelative.isEmpty()) {
+            return false;
+        }
+        String lower = rawRelative.toLowerCase(Locale.ROOT);
+        if (lower.contains("..") || lower.contains("\\") || lower.contains("%2e")
+            || lower.contains("%2f") || lower.contains("%5c") || lower.contains("\0")) {
+            return false;
+        }
+        String decoded;
+        try {
+            decoded = URLDecoder.decode(rawRelative, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return false;
+        }
+        if (decoded.isEmpty() || decoded.startsWith("/") || decoded.contains("..")
+            || decoded.contains("\\") || decoded.contains("\0")) {
+            return false;
+        }
+        Path base = Path.of(BASE_DIR).normalize();
+        Path target = base.resolve(decoded).normalize();
+        return target.startsWith(base) && !target.equals(base);
+    }
+
+    private CachedAsset loadAsset(String classpathLocation) throws java.io.IOException {
+        var cached = assetCache.get(classpathLocation);
+        if (cached != null) {
+            return cached;
+        }
+        byte[] bytes;
+        if (MediaType.TEXT_HTML.equals(mediaTypeOf(classpathLocation.substring(classpathLocation.lastIndexOf('/') + 1)))) {
+            bytes = readText(classpathLocation).getBytes(StandardCharsets.UTF_8);
+        } else {
+            bytes = readBytes(classpathLocation);
+        }
+        String etag = "\"" + shortHash(new String(bytes, StandardCharsets.ISO_8859_1)) + "\"";
+        var asset = new CachedAsset(bytes, etag);
+        assetCache.putIfAbsent(classpathLocation, asset);
+        return asset;
     }
 
     /* ---------------- 只读数据接口 ---------------- */
 
     private Mono<ServerResponse> cards(ServerRequest request) {
-        var letterMono = client.listAll(GoodnightLetterView.class, ListOptions.builder().build(), Sort.unsorted())
-            .collectList()
-            .defaultIfEmpty(List.of());
-        var signupMono = client.listAll(SignupView.class, ListOptions.builder().build(), Sort.unsorted())
-            .collectList()
-            .defaultIfEmpty(List.of());
-
-        return Mono.zip(letterMono, signupMono).map(tuple -> assemble(tuple.getT1(), tuple.getT2()))
+        String ip = ClientIpUtils.of(request);
+        if (!rateAllowed("cards:" + ip, 60)) {
+            return degradeCards("请求过于频繁，请稍后重试");
+        }
+        // letter 正文不进卡池，只取计数，避免全量加载来信内容。
+        var letterCountMono = client.countBy(GoodnightLetterView.class, ListOptions.builder().build())
+            .defaultIfEmpty(0L);
+        return Mono.zip(letterCountMono, signups())
+            .map(tuple -> assemble(tuple.getT1(), tuple.getT2()))
             .flatMap(body -> ServerResponse.ok()
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(body))
-            .onErrorResume(e -> ServerResponse.status(500)
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(Map.of("error", "加载失败，请稍后重试", "cards", List.of())));
+            .onErrorResume(e -> {
+                LoggerFactory.getLogger(CardFlipRouter.class)
+                    .warn("卡池加载降级（PluginGoodnight 可能缺失或停用）: {}", e.toString());
+                return degradeCards("卡池暂不可用，请稍后重试");
+            });
+    }
+
+    private Mono<ServerResponse> degradeCards(String message) {
+        return ServerResponse.status(HttpStatus.SERVICE_UNAVAILABLE)
+            .contentType(MediaType.APPLICATION_JSON)
+            .bodyValue(Map.of("error", message, "cards", List.of(), "degraded", true));
     }
 
     /** 返回抽卡规则 + 当天已用次数 + 已抽卡片 id（供前端按钮置灰与去重）+ 前台文案。 */
     private Mono<ServerResponse> state(ServerRequest request) {
-        var identity = identityOf(request);
-        return Mono.zip(setting.get(), setting.copy(), drawStore.drawnToday(identity))
+        String ip = ClientIpUtils.of(request);
+        if (!rateAllowed("state:" + ip, 120)) {
+            return failClosedState();
+        }
+        return identityOf(request).flatMap(identity -> Mono.zip(
+                setting.get(), setting.copy(), drawStore.drawnToday(identity)))
             .flatMap(tuple -> {
                 var cfg = tuple.getT1();
                 var copy = tuple.getT2();
@@ -194,9 +270,13 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                 body.put("copy", copyBody);
                 return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(body);
             })
-            .onErrorResume(e -> ServerResponse.status(500)
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(Map.of("error", "加载失败，请稍后重试")));
+            .onErrorResume(e -> failClosedState());
+    }
+
+    private Mono<ServerResponse> failClosedState() {
+        return ServerResponse.status(HttpStatus.SERVICE_UNAVAILABLE)
+            .contentType(MediaType.APPLICATION_JSON)
+            .bodyValue(Map.of("error", "抽卡规则加载失败，请稍后重试", "degraded", true));
     }
 
     /* ---------------- 写操作（供 CardFlipPublicEndpoint 以 POST /apis/... 调用） ---------------- */
@@ -204,12 +284,11 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
     /**
      * POST 记录一次抽卡（经 {@code /apis/api.plugin.halo.run/v1alpha1/plugins/PluginCardFlip/records}）。
      * body: {@code {"cardId":"<卡池内 id>","nonce":"<本次抽卡幂等键>"}}。
-     * 身份、额度、卡池成员、重复卡均由服务端校验；不信任客户端 device。
+     * 身份、额度、卡池成员、重复卡与持久化 nonce 均由服务端校验；不信任客户端 device。
      */
     Mono<ServerResponse> record(ServerRequest request) {
         var ip = ClientIpUtils.of(request);
-        var identity = identityOf(request);
-        return request.bodyToMono(Map.class)
+        return identityOf(request).flatMap(identity -> request.bodyToMono(Map.class)
             .defaultIfEmpty(Map.of())
             .flatMap(body -> {
                 var cardId = body.get("cardId") == null ? "" : body.get("cardId").toString().trim();
@@ -220,12 +299,6 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                 if (cardId.isEmpty()) {
                     return jsonResponse(reject("invalid_card", "卡片不存在"));
                 }
-                if (!nonce.isEmpty()) {
-                    purgeExpiredNonces();
-                    if (seenNonces.putIfAbsent(nonce + "|" + identity, System.currentTimeMillis()) != null) {
-                        return jsonResponse(reject("duplicate_request", "重复请求，请重新抽卡"));
-                    }
-                }
                 return Mono.zip(setting.get(), publicCardIds())
                     .flatMap(tuple -> {
                         var cfg = tuple.getT1();
@@ -233,7 +306,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                         if (!validIds.contains(cardId)) {
                             return jsonResponse(reject("invalid_card", "卡片不存在"));
                         }
-                        return drawStore.recordDraw(identity, cardId,
+                        return drawStore.recordDraw(identity, cardId, nonce,
                                 cfg.getDailyDrawLimit(), cfg.isAllowDuplicates())
                             .flatMap(result -> {
                                 var resp = new LinkedHashMap<String, Object>();
@@ -241,51 +314,58 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                                 resp.put("remaining", cfg.getDailyDrawLimit() <= 0 ? -1
                                     : Math.max(0, cfg.getDailyDrawLimit() - result.drawn().size()));
                                 resp.put("allowDuplicates", cfg.isAllowDuplicates());
+                                if (result.duplicateRequest()) {
+                                    resp.put("ok", false);
+                                    resp.put("reason", "duplicate_request");
+                                    resp.put("message", "重复请求，请重新抽卡");
+                                    return jsonResponse(resp);
+                                }
                                 if (result.quotaExhausted()) {
                                     resp.put("ok", false);
                                     resp.put("reason", "quota_exhausted");
                                     resp.put("message", cfg.getQuotaExhaustedMessage());
-                                    if (!nonce.isEmpty()) {
-                                        seenNonces.remove(nonce + "|" + identity);
-                                    }
                                     return jsonResponse(resp);
                                 }
                                 if (result.duplicate()) {
                                     resp.put("ok", false);
                                     resp.put("reason", "duplicate_card");
                                     resp.put("message", "这张卡已收录，请重新抽卡");
-                                    if (!nonce.isEmpty()) {
-                                        seenNonces.remove(nonce + "|" + identity);
-                                    }
                                     return jsonResponse(resp);
                                 }
                                 resp.put("ok", true);
                                 return statsStore.incrementTotal(drawStore.todayDrawTotal().map(Integer::longValue))
                                     .map(total -> {
-                                        resp.put("totalDrawCount", total);
+                                        resp.put("totalDrawCount", total >= 0 ? total : null);
+                                        resp.put("statsDegraded", total < 0);
                                         return resp;
                                     })
                                     .onErrorResume(e -> {
                                         LoggerFactory.getLogger(CardFlipRouter.class)
                                             .warn("累计抽卡计数累加失败，降级返回当前值: {}", e.toString());
                                         return statsStore.get().map(s -> {
-                                            resp.put("totalDrawCount", s.totalDrawCount());
+                                            resp.put("totalDrawCount", s.isUnknown() ? null : s.totalDrawCount());
+                                            resp.put("statsDegraded", true);
                                             return resp;
                                         });
                                     })
                                     .flatMap(this::jsonResponse);
                             });
+                    })
+                    .onErrorResume(e -> {
+                        LoggerFactory.getLogger(CardFlipRouter.class)
+                            .warn("卡池不可用，拒绝抽卡上报: {}", e.toString());
+                        return jsonResponse(reject("cards_unavailable", "卡池暂不可用，请稍后再试"));
                     });
-            });
+            }));
     }
 
     /**
      * POST 按邮箱查本人卡（经 {@code /apis/api.plugin.halo.run/v1alpha1/plugins/PluginCardFlip/my-card}）。
-     * 邮箱走请求体，不进访问日志；按 IP 限流；响应不暴露报名实体 UUID。
+     * 邮箱走请求体，不进访问日志；按 IP 与邮箱双重限流；响应不暴露报名实体 UUID。
      */
     Mono<ServerResponse> myCard(ServerRequest request) {
         var ip = ClientIpUtils.of(request);
-        if (!rateAllowed("my-card:" + ip, 10)) {
+        if (!rateAllowed("my-card:" + ip, 5)) {
             return jsonResponse(Map.of("found", false, "error", "rate_limited"));
         }
         return request.bodyToMono(Map.class)
@@ -296,10 +376,13 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                 if (email.isEmpty() || email.length() > 254 || !email.contains("@")) {
                     return jsonResponse(Map.of("found", false));
                 }
-                return client.listAll(SignupView.class, ListOptions.builder().build(), Sort.unsorted())
-                    .collectList()
-                    .defaultIfEmpty(List.of())
-                    .flatMap(signups -> {
+                if (!rateAllowed("my-card-mail:" + shortHash(email.toLowerCase(Locale.ROOT)), 5)) {
+                    return jsonResponse(Map.of("found", false, "error", "rate_limited"));
+                }
+                return Mono.zip(signups(), publicCardIds())
+                    .flatMap(tuple -> {
+                        var signups = tuple.getT1();
+                        var validIds = tuple.getT2();
                         var rows = buildExchangeCards(signups, true);
                         Map<String, Object> matched = null;
                         for (var signup : signups) {
@@ -310,7 +393,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                             }
                             var name = signup.getMetadata().getName() == null ? "" : signup.getMetadata().getName();
                             for (var row : rows) {
-                                if (name.equals(row.get("code"))) {
+                                if (name.equals(row.get("code")) && validIds.contains(String.valueOf(row.get("id")))) {
                                     matched = new LinkedHashMap<>(row);
                                     matched.remove("code");
                                     matched.remove("source");
@@ -345,53 +428,81 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
     }
 
     private boolean rateAllowed(String key, int limit) {
+        purgeExpiredRateWindows();
         return rateWindows.computeIfAbsent(key, ignored -> new RateWindow()).tryAcquire(limit);
     }
 
-    private void purgeExpiredNonces() {
-        long now = System.currentTimeMillis();
-        if (seenNonces.size() > 2048) {
-            seenNonces.entrySet().removeIf(e -> now - e.getValue() > NONCE_TTL_MS);
+    private void purgeExpiredRateWindows() {
+        if (rateWindows.size() > 1024) {
+            long now = System.currentTimeMillis();
+            rateWindows.entrySet().removeIf(e -> now - e.getValue().start >= 60_000L);
         }
     }
 
-    private Mono<List<String>> publicCardIds() {
+    /** 报名卡池短时缓存（15 秒），cards / state / record / my-card 共用，避免重复全量查询。 */
+    private Mono<List<SignupView>> signups() {
+        var cached = signupCache;
+        if (cached != null && cached.isValid()) {
+            return Mono.just(cached.signups());
+        }
         return client.listAll(SignupView.class, ListOptions.builder().build(), Sort.unsorted())
             .collectList()
             .defaultIfEmpty(List.of())
-            .map(signups -> {
-                var ids = new ArrayList<String>();
-                for (var row : buildExchangeCards(signups, false)) {
-                    ids.add(String.valueOf(row.get("id")));
-                }
-                return ids;
-            });
+            .doOnNext(list -> signupCache = new SignupCache(list,
+                System.currentTimeMillis() + SIGNUP_CACHE_TTL.toMillis()));
+    }
+
+    private Mono<List<String>> publicCardIds() {
+        return signups().map(signups -> {
+            var ids = new ArrayList<String>();
+            for (var row : buildExchangeCards(signups, false)) {
+                ids.add(String.valueOf(row.get("id")));
+            }
+            return ids;
+        });
     }
 
     /**
-     * 抽卡身份：只取服务端可信客户端 IP 并做摘要，杜绝客户端自报 device 重置每日额度。
+     * 抽卡身份：IP 摘要 + 可选已登录账号摘要。
+     * 匿名访客按服务端可信 IP 计额度；已登录用户按账号计额度，避免 NAT 共享出口多人互相挤占。
      * state 与 record 两条链路共用，保证扣减与显示一致。
      */
-    private String identityOf(ServerRequest request) {
+    private Mono<String> identityOf(ServerRequest request) {
         String ip = ClientIpUtils.of(request);
+        String ipHash = shortHash(ip);
+        String ipIdentity = "ip-" + ipHash;
+        return request.principal()
+            .map(principal -> {
+                String name = principal.getName();
+                if (name == null || name.isBlank() || "anonymousUser".equals(name)
+                    || "anonymous".equalsIgnoreCase(name)) {
+                    return ipIdentity;
+                }
+                return "acct-" + shortHash(name) + "-" + ipHash.substring(0, Math.min(8, ipHash.length()));
+            })
+            .defaultIfEmpty(ipIdentity)
+            .onErrorReturn(ipIdentity);
+    }
+
+    private static String shortHash(String input) {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256")
-                .digest(ip.getBytes(StandardCharsets.UTF_8));
-            var hex = new StringBuilder(16);
-            for (int i = 0; i < 8; i++) {
+                .digest(input.getBytes(StandardCharsets.UTF_8));
+            var hex = new StringBuilder(32);
+            for (int i = 0; i < 16; i++) {
                 hex.append(String.format(Locale.ROOT, "%02x", digest[i] & 0xff));
             }
-            return "ip-" + hex;
+            return hex.toString();
         } catch (Exception e) {
-            return "ip-fallback";
+            return "fallback-" + Integer.toHexString(input.hashCode());
         }
     }
 
-    private Map<String, Object> assemble(List<GoodnightLetterView> letters, List<SignupView> signups) {
+    private Map<String, Object> assemble(long letterCount, List<SignupView> signups) {
         var cards = buildExchangeCards(signups, false);
         var body = new LinkedHashMap<String, Object>();
         body.put("source", "PluginGoodnight (read-only)");
-        body.put("letterTasks", letters.size());
+        body.put("letterTasks", letterCount);
         body.put("signups", signups.size());
         body.put("count", cards.size());
         body.put("cards", cards);
@@ -399,13 +510,20 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
     }
 
     /**
-     * 把交换晚安报名组装成卡片行：只收录已确认公开（SENT）的报名，
+     * 把交换晚安报名组装成卡片行：只收录已确认公开（SENT）且未显式拒绝公开交换的报名
+     * （exchangeSelected 为 null 表示旧数据按已同意收录，避免卡池恒空；显式 false 必须排除），
+     * 按 creationTimestamp / metadata.name 稳定排序，卡 id 由报名实体名 SHA-256 派生；
      * 默认不输出报名实体 UUID（code/source）；仅 myCard 内部匹配时可临时开启。
      */
     private List<Map<String, Object>> buildExchangeCards(List<SignupView> signups, boolean includeInternalCode) {
+        var sorted = new ArrayList<>(signups);
+        sorted.sort(Comparator
+            .comparing((SignupView s) -> s.getMetadata() == null ? null : s.getMetadata().getCreationTimestamp(),
+                Comparator.nullsLast(Comparator.naturalOrder()))
+            .thenComparing(s -> s.getMetadata() == null || s.getMetadata().getName() == null
+                ? "" : s.getMetadata().getName()));
         var cards = new ArrayList<Map<String, Object>>();
-        var exchangeSeq = new int[] {0, 0};
-        for (var signup : signups) {
+        for (var signup : sorted) {
             var spec = signup.getSpec();
             if (spec == null || spec.getWish() == null || spec.getWish().isBlank()) {
                 continue;
@@ -414,15 +532,17 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             if (!"SENT".equals(status)) {
                 continue;
             }
-            var idx = exchangeSeq[0] + exchangeSeq[1];
-            var night = idx % 2 == 0 ? 1 : 2;
-            exchangeSeq[night - 1] += 1;
-            var no = exchangeSeq[night - 1];
+            // 显式拒绝公开交换（exchangeSelected=false）的寄语绝不进入卡池
+            if (Boolean.FALSE.equals(spec.getExchangeSelected())) {
+                continue;
+            }
+            String entityName = signup.getMetadata() == null || signup.getMetadata().getName() == null
+                ? "" : signup.getMetadata().getName();
             var row = new LinkedHashMap<String, Object>();
-            row.put("id", "gn-exchange-%s-%d".formatted(night == 1 ? "n1" : "n2", no));
+            row.put("id", "gn-exchange-" + shortHash(entityName));
             row.put("kind", "exchange");
-            row.put("night", night);
-            row.put("no", no);
+            row.put("night", 1);
+            row.put("no", cards.size() + 1);
             row.put("title", "");
             row.put("body", spec.getWish().trim());
             row.put("signer", spec.getNickname() == null || spec.getNickname().isBlank()
@@ -430,8 +550,8 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             row.put("wall", spec.getWall() == null ? "" : spec.getWall().trim());
             row.put("school", spec.getSchool() == null ? "" : spec.getSchool().trim());
             row.put("rarity", "common");
-            if (includeInternalCode && signup.getMetadata() != null) {
-                row.put("code", signup.getMetadata().getName() == null ? "" : signup.getMetadata().getName());
+            if (includeInternalCode) {
+                row.put("code", entityName);
             }
             cards.add(row);
         }
@@ -576,6 +696,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             private String wall;
             private String wish;
             private String status;
+            private Boolean exchangeSelected;
             private String sentAt;
 
             public String getEmail() {
@@ -624,6 +745,14 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
 
             public void setStatus(String status) {
                 this.status = status;
+            }
+
+            public Boolean getExchangeSelected() {
+                return exchangeSelected;
+            }
+
+            public void setExchangeSelected(Boolean exchangeSelected) {
+                this.exchangeSelected = exchangeSelected;
             }
 
             public String getSentAt() {

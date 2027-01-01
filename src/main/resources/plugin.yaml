@@ -3,7 +3,7 @@ kind: Plugin
 metadata:
   name: PluginCardFlip
 spec:
-  version: 1.2.3
+  version: 1.2.4
   requires: ">=2.27.0"
   author:
     name: NUCMA
@@ -13,6 +13,6 @@ spec:
   description: "cardflip 抽卡翻信互动页：卡包半圆陈列、单抽翻牌。数据只读来自 PluginGoodnight 的晚安信与交换晚安，不修改其任何数据。"
   license:
     - name: "GPL-3.0"
-  enabled: true
+  # 不声明 spec.enabled：普通上传安装由 Halo 决定启用状态（清单声明会被覆盖且不符合官方规范）。
   settingName: plugin-cardflip-settings
   configMapName: plugin-cardflip-configmap
