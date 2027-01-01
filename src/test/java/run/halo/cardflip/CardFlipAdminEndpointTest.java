@@ -49,6 +49,7 @@ class CardFlipAdminEndpointTest {
         when(statsStore.ensureInitialized(any())).thenReturn(
             Mono.just(new CardFlipStatsStore.TotalStats(42L, "2027-01-01")));
         when(statsStore.resetTotal()).thenReturn(Mono.just(0L));
+        when(drawStore.repairCorruptedRecords()).thenReturn(Mono.just(2));
         var endpoint = new CardFlipAdminEndpoint(client, drawStore, statsStore);
         web = WebTestClient.bindToRouterFunction(RouterFunctions.route()
             .path("/apis/api.cardflip.halo.run/v1alpha1", endpoint::endpoint)
@@ -125,6 +126,22 @@ class CardFlipAdminEndpointTest {
     }
 
     @Test
+    void adminCanRepairCorruptedDrawRecordsWithoutLeakingErrors() {
+        web.delete().uri(BASE + "/draw-records/bad").exchange()
+            .expectStatus().isOk()
+            .expectBody().jsonPath("$.ok").isEqualTo(true)
+            .jsonPath("$.removed").isEqualTo(2);
+        org.mockito.Mockito.verify(drawStore).repairCorruptedRecords();
+
+        when(drawStore.repairCorruptedRecords())
+            .thenReturn(Mono.error(new IllegalStateException("secret-storage-error")));
+        web.delete().uri(BASE + "/draw-records/bad").exchange()
+            .expectStatus().is5xxServerError()
+            .expectBody().jsonPath("$.error").value(msg ->
+                assertThat(msg.toString()).doesNotContain("secret"));
+    }
+
+    @Test
     void roleTemplateCoversAllAdminRoutesAndDoesNotExposeThemToAnonymous() throws Exception {
         String yaml = Files.readString(Path.of("src/main/resources/extensions/roleTemplate.yaml"),
             StandardCharsets.UTF_8);
@@ -132,6 +149,6 @@ class CardFlipAdminEndpointTest {
         assertThat(parts).hasSize(2);
         assertThat(parts[0]).doesNotContain("api.cardflip.halo.run");
         assertThat(parts[1]).contains("api.cardflip.halo.run", "draw-stats", "settings",
-            "allow-reset-archive", "plugin:cardflip:manage");
+            "allow-reset-archive", "draw-records/bad", "plugin:cardflip:manage");
     }
 }

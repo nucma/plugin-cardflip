@@ -66,6 +66,7 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
         return RouterFunctions.route()
             .GET("/draw-stats", this::getStats)
             .DELETE("/draw-stats", this::resetStats)
+            .DELETE("/draw-records/bad", this::repairDrawRecords)
             .PUT("/allow-reset-archive", this::updateAllowResetArchive)
             .GET("/settings", this::getSettings)
             .PUT("/settings", this::saveSettings)
@@ -105,6 +106,21 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
             .onErrorResume(e -> {
                 log.warn("重置累计抽卡统计失败", e);
                 return errorJson(500, "重置统计失败，请稍后重试");
+            });
+    }
+
+    /** 站长自助清理当日损坏抽卡条目（HALO-294）；仅删坏键，不动正常额度/去重/明细。 */
+    private Mono<ServerResponse> repairDrawRecords(ServerRequest request) {
+        return drawStore.repairCorruptedRecords()
+            .flatMap(removed -> {
+                if (removed > 0) {
+                    log.warn("管理员清理损坏抽卡记录条目数: {}", removed);
+                }
+                return okJson(Map.of("ok", true, "removed", removed));
+            })
+            .onErrorResume(e -> {
+                log.warn("清理损坏抽卡记录失败", e);
+                return errorJson(500, "清理损坏记录失败，请稍后重试");
             });
     }
 

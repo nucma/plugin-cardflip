@@ -139,20 +139,94 @@ class CardFlipDrawStoreTest {
     }
 
     @Test
-    void parseFailureThrowsAndNeverOverwritesSnapshot() {
+    void parseFailureFailClosesForOwnerAndIsolatesOthersWithoutOverwritingSnapshot() {
         String corrupted = "{broken-json";
         putMap(shardName(), new HashMap<>(Map.of(
             todayKey("ip-abc"), "[\"gn-1\"]",
             todayKey("ip-broken"), corrupted)));
 
+        // 坏数据归属者 fail-closed；他人不受影响且坏条目原样保留
         org.assertj.core.api.Assertions.assertThatThrownBy(
-            () -> store.recordDraw("ip-abc", "gn-2", "n1", 5, false).block())
+            () -> store.recordDraw("ip-broken", "gn-2", "n1", 5, false).block())
             .isInstanceOf(IllegalStateException.class);
-        org.assertj.core.api.Assertions.assertThatThrownBy(
-            () -> store.drawnToday("ip-abc").block())
-            .isInstanceOf(IllegalStateException.class);
-        assertThat(maps.get(shardName()).getData().get(todayKey("ip-abc"))).isEqualTo("[\"gn-1\"]");
+        assertThat(store.drawnToday("ip-abc").block()).containsExactly("gn-1");
+        assertThat(store.recordDraw("ip-abc", "gn-2", "n2", 5, false).block().usedToday()).isEqualTo(2);
         assertThat(maps.get(shardName()).getData().get(todayKey("ip-broken"))).isEqualTo(corrupted);
+    }
+
+    @Test
+    void dedupAndQuotaSurviveDetailTruncation() {
+        // 模拟明细被截断到 1 条后的存量分片：独立去重与额度键仍保留完整状态（HALO-118）
+        String dedupKey = todayKey("dedup|ip-abc");
+        String quotaKey = todayKey("q|ip-abc");
+        putMap(shardName(), Map.of(
+            todayKey("ip-abc"), "[\"gn-2\"]",
+            dedupKey, "[\"gn-1\",\"gn-2\"]",
+            quotaKey, "3"));
+
+        DrawResult duplicate = store.recordDraw("ip-abc", "gn-1", "n-new", 5, false).block();
+        assertThat(duplicate.duplicate()).isTrue();
+        assertThat(duplicate.usedToday()).isEqualTo(3);
+
+        DrawResult exhausted = store.recordDraw("ip-abc", "gn-3", "n-new2", 3, false).block();
+        assertThat(exhausted.quotaExhausted()).isTrue();
+        assertThat(exhausted.usedToday()).isEqualTo(3);
+        assertThat(store.usedToday("ip-abc").block()).isEqualTo(3);
+
+        DrawResult ok = store.recordDraw("ip-abc", "gn-3", "n-new3", 5, false).block();
+        assertThat(ok.usedToday()).isEqualTo(4);
+        assertThat(maps.get(shardName()).getData().get(dedupKey)).contains("gn-1", "gn-2", "gn-3");
+        assertThat(maps.get(shardName()).getData().get(quotaKey)).isEqualTo("4");
+    }
+
+    @Test
+    void legacyAccountIpKeyMigratesToAccountOnlyKey() {
+        // 旧键 acct-<64hex>-<ip8> → 新键 acct-<64hex>，当日已用额度与去重延续（HALO-292）
+        String acct = "a".repeat(32);
+        String legacy = "acct-" + acct + "-deadbeef";
+        String legacyKey = todayKey(legacy);
+        putMap(shardName(), Map.of(
+            legacyKey, "[\"gn-1\"]",
+            todayKey("dedup|" + legacy), "[\"gn-1\"]",
+            todayKey("q|" + legacy), "2"));
+
+        assertThat(store.drawnToday("acct-" + acct).block()).containsExactly("gn-1");
+        assertThat(store.usedToday("acct-" + acct).block()).isEqualTo(2);
+
+        DrawResult duplicate = store.recordDraw("acct-" + acct, "gn-1", "n1", 5, false).block();
+        assertThat(duplicate.duplicate()).isTrue();
+        assertThat(duplicate.usedToday()).isEqualTo(2);
+        assertThat(maps.get(shardName()).getData()).doesNotContainKey(legacyKey);
+
+        DrawResult ok = store.recordDraw("acct-" + acct, "gn-2", "n2", 5, false).block();
+        assertThat(ok.usedToday()).isEqualTo(3);
+        assertThat(maps.get(shardName()).getData().get(todayKey("acct-" + acct)))
+            .contains("gn-1", "gn-2");
+    }
+
+    @Test
+    void singleCorruptedRecordIsIsolatedAndRepairableWithoutStoppingOthers() {
+        String broken = "{broken-json";
+        putMap(shardName(), Map.of(
+            todayKey("ip-abc"), "[\"gn-1\"]",
+            todayKey("ip-broken"), broken));
+
+        DrawResult ok = store.recordDraw("ip-abc", "gn-2", "n1", 5, false).block();
+        assertThat(ok.usedToday()).isEqualTo(2);
+        assertThat(store.drawnToday("ip-abc").block()).containsExactly("gn-1", "gn-2");
+        // 坏条目原样隔离保留，供站长定位，不被正常抽卡覆盖丢失
+        assertThat(maps.get(shardName()).getData().get(todayKey("ip-broken"))).isEqualTo(broken);
+
+        // 当前身份自身额度键损坏时仍 fail-closed
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> store.recordDraw("ip-broken", "gn-1", "n2", 5, false).block())
+            .isInstanceOf(IllegalStateException.class);
+
+        // 后台修复通道只清理坏键
+        assertThat(store.repairCorruptedRecords().block()).isEqualTo(1);
+        assertThat(maps.get(shardName()).getData()).doesNotContainKey(todayKey("ip-broken"));
+        assertThat(maps.get(shardName()).getData().get(todayKey("ip-abc"))).contains("gn-1", "gn-2");
+        assertThat(store.repairCorruptedRecords().block()).isEqualTo(0);
     }
 
     @Test

@@ -1,5 +1,12 @@
 # 更新日志
 
+## 1.2.6 · 2027-01-01（第五轮复检 · 归档只读同步）
+
+*影响面：与 `plugin-goodnight` 内置抽卡同源同步；现网运行晚安插件内置抽卡，本独立仓保持停用归档，不再单独部署，也不宣称与现网完全一致。*
+- 【中】`CardFlipDrawStore` 的 `dedup|`/`q|` 独立于明细，state/record 用 `usedToday` 计数；身份键迁移兼容旧 `acct+IP` 键并持久化；损坏记录隔离与后台 DELETE `/draw-records/bad` 修复通道。
+- 【中】`my-card` 加回执防伪码 `receiptCode`；卡池缓存 Watcher 可释放且仅活跃时失效；静态资产 16MB 总量上限与字体 MIME；后台坏记录清理 RBAC。
+- 【小】`plugin.yaml` 补 `pluginDependencies: PluginGoodnight >=0.0.59`（不改名、无上界属平台约束）；README 同步归档停发版口径与 jar 名；36 个单测与 UI 构建全通过。
+
 ## 1.2.5 · 2027-01-01（第四轮复检总表 · 归档同步）
 
 *影响面：与 `plugin-goodnight` 内置抽卡模块行为对齐；现网运行的是晚安插件内置抽卡，本独立仓保持停用归档。*

@@ -41,3 +41,7 @@ rules:
   - apiGroups: [ "api.cardflip.halo.run" ]
     resources: [ "allow-reset-archive" ]
     verbs: [ "update" ]
+  # 坏记录自助清理（DELETE -> delete，仅管理员）
+  - apiGroups: [ "api.cardflip.halo.run" ]
+    resources: [ "draw-records/bad" ]
+    verbs: [ "delete" ]

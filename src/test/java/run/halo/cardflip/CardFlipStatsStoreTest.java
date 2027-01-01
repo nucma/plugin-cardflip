@@ -151,6 +151,19 @@ class CardFlipStatsStoreTest {
     }
 
     @Test
+    void negativeCountIsTreatedAsCorruptedAndRepairableByExplicitReset() {
+        seedStats("{\"totalDrawCount\":-7,\"updatedAt\":\"2027-01-01\"}");
+        assertThat(store.get().block().corrupted()).isTrue();
+        assertThat(store.ensureInitialized(Mono.just(50L)).block().isUnknown()).isTrue();
+        assertThat(stored.get().getData().get("stats")).contains("-7");
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> store.incrementTotal(Mono.just(50L)).block())
+            .isInstanceOf(IllegalStateException.class);
+        assertThat(store.resetTotal().block()).isEqualTo(0L);
+        assertThat(store.get().block().totalDrawCount()).isEqualTo(0L);
+    }
+
+    @Test
     void readFailureReturnsUnknownRatherThanZero() {
         fetchFails.set(true);
         TotalStats got = store.get().block();

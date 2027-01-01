@@ -7,8 +7,11 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.domain.Sort;
 import org.springframework.test.web.reactive.server.WebTestClient;
@@ -48,10 +51,13 @@ class CardFlipRouterTest {
             .build();
     }
 
+    private static final Instant SIGNUP_CREATED = Instant.parse("2027-01-01T12:00:00Z");
+
     private SignupView signup(String name, String status, String email, String wish, Boolean exchangeSelected) {
         var view = new SignupView();
         var meta = new Metadata();
         meta.setName(name);
+        meta.setCreationTimestamp(SIGNUP_CREATED);
         view.setMetadata(meta);
         var spec = new SignupView.Spec();
         spec.setStatus(status);
@@ -171,14 +177,15 @@ class CardFlipRouterTest {
         stubSignups(
             signup("uuid-optout", "SENT", "opt@qq.com", "拒绝公开", false),
             signup("uuid-sent", "SENT", "s@qq.com", "公开寄语内容", true));
+        String code = CardFlipRouter.receiptCodeOf(SIGNUP_CREATED);
         web().post().uri(BASE + "/plugins/PluginCardFlip/my-card")
-            .bodyValue(Map.of("email", "S@qq.com"))
+            .bodyValue(Map.of("email", "S@qq.com", "receiptCode", code))
             .exchange().expectStatus().isOk()
             .expectBody().jsonPath("$.found").isEqualTo(true)
             .jsonPath("$.card.code").doesNotExist()
             .jsonPath("$.card.source").doesNotExist();
         web().post().uri(BASE + "/plugins/PluginCardFlip/my-card")
-            .bodyValue(Map.of("email", "opt@qq.com"))
+            .bodyValue(Map.of("email", "opt@qq.com", "receiptCode", code))
             .exchange().expectStatus().isOk()
             .expectBody().jsonPath("$.found").isEqualTo(false);
     }
@@ -188,6 +195,7 @@ class CardFlipRouterTest {
         when(setting.get()).thenReturn(Mono.error(new IllegalStateException("settings down")));
         when(setting.copy()).thenReturn(Mono.just(new CardFlipSetting.CopyConfig()));
         when(drawStore.drawnToday(any())).thenReturn(Mono.just(List.of()));
+        when(drawStore.usedToday(any())).thenReturn(Mono.just(0));
         WebTestClient web = web();
         web.get().uri("/cardflip/api/state").exchange().expectStatus().isEqualTo(503)
             .expectBody().jsonPath("$.degraded").isEqualTo(true);
@@ -205,8 +213,9 @@ class CardFlipRouterTest {
         stubSignups(
             signup("uuid-legacy", "SENT", "l@qq.com", "未明示同意的寄语", null),
             signup("uuid-sent", "SENT", "s@qq.com", "公开寄语内容", true));
+        String code = CardFlipRouter.receiptCodeOf(SIGNUP_CREATED);
         web().post().uri(BASE + "/plugins/PluginCardFlip/my-card")
-            .bodyValue(Map.of("email", "S@qq.com"))
+            .bodyValue(Map.of("email", "S@qq.com", "receiptCode", code))
             .exchange().expectStatus().isOk()
             .expectBody().jsonPath("$.found").isEqualTo(true);
         var optionsCaptor = org.mockito.ArgumentCaptor.forClass(ListOptions.class);
@@ -215,7 +224,16 @@ class CardFlipRouterTest {
         assertThat(optionsCaptor.getAllValues()).anyMatch(o -> o.toCondition() != null
             && String.valueOf(o.toCondition()).contains("spec.email"));
         web().post().uri(BASE + "/plugins/PluginCardFlip/my-card")
-            .bodyValue(Map.of("email", "l@qq.com"))
+            .bodyValue(Map.of("email", "l@qq.com", "receiptCode", code))
+            .exchange().expectStatus().isOk()
+            .expectBody().jsonPath("$.found").isEqualTo(false);
+        // 仅凭邮箱无回执凭证不得查他人卡（HALO-122）
+        web().post().uri(BASE + "/plugins/PluginCardFlip/my-card")
+            .bodyValue(Map.of("email", "S@qq.com"))
+            .exchange().expectStatus().isOk()
+            .expectBody().jsonPath("$.found").isEqualTo(false);
+        web().post().uri(BASE + "/plugins/PluginCardFlip/my-card")
+            .bodyValue(Map.of("email", "S@qq.com", "receiptCode", "WRONGCODE12345"))
             .exchange().expectStatus().isOk()
             .expectBody().jsonPath("$.found").isEqualTo(false);
     }
@@ -249,6 +267,75 @@ class CardFlipRouterTest {
         web.get().uri("/cardflip/src/%2e%2e/%2e%2e/plugin.yaml").exchange().expectStatus().isNotFound();
         web.get().uri("/cardflip/src/..%2f..%2fplugin.yaml").exchange().expectStatus().isNotFound();
         web.get().uri("/cardflip/src/..\\..\\plugin.yaml").exchange().expectStatus().isNotFound();
+    }
+
+    @Test
+    void watcherLifecycleIsDisposableAndInvalidatesCacheOnlyWhileActive() {
+        stubSignups(signup("uuid-sent", "SENT", "s@qq.com", "公开寄语内容", true));
+        var router = new CardFlipRouter(client, setting, drawStore, statsStore);
+        var watcher = router.watcher();
+        var hookRuns = new AtomicInteger();
+        var unregistered = new AtomicBoolean();
+        assertThat(watcher.isDisposed()).isFalse();
+        watcher.registerDisposeHook(() -> {
+            hookRuns.incrementAndGet();
+            unregistered.set(true);
+        });
+
+        var web = WebTestClient.bindToRouterFunction(router).build();
+        web.get().uri("/cardflip/api/cards").exchange()
+            .expectStatus().isOk().expectBody().jsonPath("$.count").isEqualTo(1);
+        // 报名撤回触发 Watcher 后缓存即时失效
+        stubSignups();
+        watcher.onDelete(signup("uuid-sent", "SENT", "s@qq.com", "公开寄语内容", true));
+        web.get().uri("/cardflip/api/cards").exchange()
+            .expectStatus().isOk().expectBody().jsonPath("$.count").isEqualTo(0);
+
+        // 停用/重载释放后注销并停止响应，不累积旧引用（HALO-287）
+        router.close();
+        assertThat(watcher.isDisposed()).isTrue();
+        assertThat(unregistered.get()).isTrue();
+        assertThat(hookRuns.get()).isEqualTo(1);
+        stubSignups(signup("uuid-sent", "SENT", "s@qq.com", "公开寄语内容", true));
+        watcher.onAdd(signup("uuid-sent", "SENT", "s@qq.com", "公开寄语内容", true));
+        assertThat(hookRuns.get()).isEqualTo(1);
+    }
+
+    @Test
+    void assetCacheHasBoundedTotalBytesAndLetterCountIsCached() {
+        stubSignups(signup("uuid-sent", "SENT", "s@qq.com", "公开寄语内容", true));
+        var router = new CardFlipRouter(client, setting, drawStore, statsStore);
+        router.assetCacheTotalLimit = 1024;
+        var web = WebTestClient.bindToRouterFunction(router).build();
+        for (String path : List.of("/cardflip/src/fonts/jinling-gb.woff2",
+            "/cardflip/assets/brand/stage-optical-light.webp",
+            "/cardflip/src/cards-config.js",
+            "/cardflip/src/main.js")) {
+            web.get().uri(path).exchange().expectStatus().isOk();
+        }
+        assertThat(router.assetCacheTotalBytes()).isLessThanOrEqualTo(1024);
+        assertThat(router.assetCacheEntryCount()).isLessThanOrEqualTo(128);
+
+        // cards 的来信计数与卡池共用缓存，连续请求只查一次 countBy（HALO-124）
+        web.get().uri("/cardflip/api/cards").exchange().expectStatus().isOk();
+        web.get().uri("/cardflip/api/cards").exchange().expectStatus().isOk();
+        verify(client, times(1)).countBy(org.mockito.ArgumentMatchers.eq(GoodnightLetterView.class),
+            any(ListOptions.class));
+    }
+
+    @Test
+    void stateUsesIndependentQuotaCountRatherThanTruncatedDetailSize() {
+        var cfg = new CardFlipSetting.BasicConfig();
+        cfg.setDailyDrawLimit(5);
+        when(setting.get()).thenReturn(Mono.just(cfg));
+        when(setting.copy()).thenReturn(Mono.just(new CardFlipSetting.CopyConfig()));
+        when(drawStore.drawnToday(any())).thenReturn(Mono.just(List.of("gn-2")));
+        when(drawStore.usedToday(any())).thenReturn(Mono.just(4));
+
+        web().get().uri("/cardflip/api/state").exchange().expectStatus().isOk()
+            .expectBody().jsonPath("$.usedToday").isEqualTo(4)
+            .jsonPath("$.remaining").isEqualTo(1)
+            .jsonPath("$.drawnIds.length()").isEqualTo(1);
     }
 
     @Test
