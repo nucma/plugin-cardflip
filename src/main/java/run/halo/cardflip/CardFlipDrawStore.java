@@ -10,9 +10,14 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.Sort;
@@ -34,6 +39,11 @@ import reactor.core.publisher.Mono;
  * <p>写入只针对单次 fetch 到的同一个分片实体做增量合并再 update（或分片缺失时 create），
  * 绝不把旧快照整表覆盖回去；解析失败与读失败一律抛错而非按空处理，避免一次瞬时错误清空当天记录。
  * 仅乐观锁/并发创建冲突重试，其它错误不重试以免写成功但响应失败时重复记账（HALO-238）。</p>
+ *
+ * <p>当日额度计数（{@code q|}）、去重集合（{@code dedup|}）与明细列表分离保存，
+ * 明细截断或身份淘汰后仍不会重抽已抽卡或重置额度（HALO-118）；升级时把旧
+ * {@code acct-<hash>-<ip8>} 键迁移到 {@code acct-<hash>} 键（HALO-292）；
+ * 单条损坏记录隔离告警并由后台修复入口清理，仅当前身份的额度/去重/幂等键损坏时 fail-closed（HALO-294）。</p>
  */
 @Component
 public class CardFlipDrawStore {
@@ -43,6 +53,9 @@ public class CardFlipDrawStore {
     private static final int SHARD_RETENTION_DAYS = 7;
     private static final int MAX_DRAWS_PER_IDENTITY = 5000;
     private static final int MAX_KEYS_PER_SHARD = 20000;
+    private static final int MAX_DEDUP_IDS = 20000;
+    private static final Pattern LEGACY_ACCOUNT_PATTERN =
+        Pattern.compile("^acct-([0-9a-f]{32})-[0-9a-f]{8}$");
     private static final long NONCE_TTL_MS = 5L * 60L * 1000L;
     private static final int MAX_RETRY = 5;
     private static final DateTimeFormatter SHARD_DATE = DateTimeFormatter.ofPattern("yyyyMMdd");
@@ -60,19 +73,28 @@ public class CardFlipDrawStore {
         .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
 
     /** 单次写入结果；quotaExhausted / duplicate / duplicateRequest 时不会落盘。 */
-    public record DrawResult(List<String> drawn, boolean quotaExhausted, boolean duplicate,
-                             boolean duplicateRequest) {
+    public record DrawResult(List<String> drawn, int usedToday, boolean quotaExhausted,
+                             boolean duplicate, boolean duplicateRequest) {
+        public DrawResult(List<String> drawn, boolean quotaExhausted, boolean duplicate,
+                          boolean duplicateRequest) {
+            this(drawn, drawn.size(), quotaExhausted, duplicate, duplicateRequest);
+        }
+
         public DrawResult(List<String> drawn, boolean quotaExhausted, boolean duplicate) {
-            this(drawn, quotaExhausted, duplicate, false);
+            this(drawn, drawn.size(), quotaExhausted, duplicate, false);
         }
 
         public static DrawResult empty() {
-            return new DrawResult(List.of(), false, false, false);
+            return new DrawResult(List.of(), 0, false, false, false);
         }
     }
 
-    /** 本次读取对应的分片实体（分片不存在时为 null）与其当日数据副本。 */
-    private record ShardSnapshot(ConfigMap cm, Map<String, String> data) {
+    /** 本次读取对应的分片实体（分片不存在时为 null）、有效当日数据、隔离损坏条目与是否发生身份键迁移。 */
+    private record ShardSnapshot(ConfigMap cm, Map<String, String> data,
+                                 Map<String, String> quarantined, boolean migrated) {
+        ShardSnapshot(ConfigMap cm, Map<String, String> data) {
+            this(cm, data, Map.of(), false);
+        }
     }
 
     private static String today() {
@@ -99,12 +121,32 @@ public class CardFlipDrawStore {
         }
     }
 
+    private static String todayPrefix() {
+        return "v2|" + today() + "|";
+    }
+
     private static String keyOf(String identity) {
-        return "v2|" + today() + "|" + identity;
+        return todayPrefix() + identity;
+    }
+
+    private static String dedupPrefix() {
+        return todayPrefix() + "dedup|";
+    }
+
+    private static String dedupKeyOf(String identity) {
+        return dedupPrefix() + identity;
+    }
+
+    private static String quotaPrefix() {
+        return todayPrefix() + "q|";
+    }
+
+    private static String quotaKeyOf(String identity) {
+        return quotaPrefix() + identity;
     }
 
     private static String noncePrefix() {
-        return "v2|" + today() + "|nonce|";
+        return todayPrefix() + "nonce|";
     }
 
     private static String nonceKeyOf(String identity, String nonce) {
@@ -126,17 +168,21 @@ public class CardFlipDrawStore {
     }
 
     private static boolean isCurrentKey(String key) {
-        return key != null && key.startsWith("v2|" + today() + "|");
+        return key != null && key.startsWith(todayPrefix());
+    }
+
+    private static boolean isDetailKey(String key) {
+        return isCurrentKey(key) && !key.startsWith(noncePrefix())
+            && !key.startsWith(dedupPrefix()) && !key.startsWith(quotaPrefix());
     }
 
     /** 今日全站已记录抽卡总条数（供后台统计页辅助展示；与累计计数分开）。 */
     public Mono<Integer> todayDrawTotal() {
-        String prefix = "v2|" + today() + "|";
         return loadShard().map(snap -> {
             int sum = 0;
             for (var entry : snap.data().entrySet()) {
                 String key = entry.getKey();
-                if (key == null || !key.startsWith(prefix) || key.startsWith(noncePrefix())) {
+                if (!isDetailKey(key)) {
                     continue;
                 }
                 sum += parseList(entry.getValue(), key).size();
@@ -152,6 +198,37 @@ public class CardFlipDrawStore {
         }
         final String key = keyOf(identity);
         return loadShard().map(snap -> parseList(snap.data().get(key), key));
+    }
+
+    /** 当日已用额度：独立额度键优先，兼容旧明细计数，明细截断/淘汰不重置额度。 */
+    public Mono<Integer> usedToday(String identity) {
+        if (identity == null || identity.isBlank()) {
+            return Mono.just(0);
+        }
+        return loadShard().map(snap -> usedToday(snap.data(), identity));
+    }
+
+    private static int usedToday(Map<String, String> data, String identity) {
+        String quotaKey = quotaKeyOf(identity);
+        int quota = parseQuota(data.get(quotaKey), quotaKey);
+        String key = keyOf(identity);
+        return Math.max(quota, parseList(data.get(key), key).size());
+    }
+
+    private static int parseQuota(String raw, String key) {
+        if (raw == null || raw.isBlank()) {
+            return 0;
+        }
+        try {
+            int value = Integer.parseInt(raw.trim());
+            if (value < 0) {
+                throw new IllegalArgumentException("quota is negative");
+            }
+            return value;
+        } catch (Exception e) {
+            log.error("[cardflip] 抽卡额度计数损坏，已拒绝按空覆盖 key={}: {}", key, e.toString());
+            throw new IllegalStateException("抽卡额度数据损坏，请人工检查 " + CONFIG_MAP_NAME, e);
+        }
     }
 
     /**
@@ -176,45 +253,77 @@ public class CardFlipDrawStore {
             return Mono.just(DrawResult.empty());
         }
         final String key = keyOf(identity);
+        final String dedupKey = dedupKeyOf(identity);
+        final String quotaKey = quotaKeyOf(identity);
         final String nonceKey = nonce == null || nonce.isBlank() ? null : nonceKeyOf(identity, nonce.trim());
-        return loadShard().flatMap(snap -> {
+        Set<String> protectedKeys = new HashSet<>();
+        protectedKeys.add(key);
+        protectedKeys.add(dedupKey);
+        protectedKeys.add(quotaKey);
+        if (nonceKey != null) {
+            protectedKeys.add(nonceKey);
+        }
+        return loadShard(protectedKeys).flatMap(snap -> {
             Map<String, String> data = new HashMap<>(snap.data());
             purgeExpiredNonces(data);
             List<String> existing = parseList(data.get(key), key);
+            List<String> dedup = parseList(data.get(dedupKey), dedupKey);
+            // 兼容升级前只有明细没有独立去重集合的存量数据
+            if (dedup.isEmpty() && !existing.isEmpty()) {
+                dedup = new ArrayList<>(existing);
+            }
+            int used = usedToday(data, identity);
             if (nonceKey != null) {
                 String claimedAt = data.get(nonceKey);
                 if (claimedAt != null && isFreshNonce(claimedAt)) {
-                    return Mono.just(new DrawResult(existing, false, false, true));
+                    return persistMigrationIfNeeded(snap, data,
+                        new DrawResult(existing, used, false, false, true));
                 }
             }
-            if (dailyDrawLimit > 0 && existing.size() >= dailyDrawLimit) {
-                return Mono.just(new DrawResult(existing, true, false, false));
+            if (dailyDrawLimit > 0 && used >= dailyDrawLimit) {
+                return persistMigrationIfNeeded(snap, data,
+                    new DrawResult(existing, used, true, false, false));
             }
-            if (!allowDuplicates && existing.contains(cardId)) {
-                return Mono.just(new DrawResult(existing, false, true, false));
+            // 去重独立于明细：明细截断或按活动淘汰后仍不能重抽已抽卡（HALO-118）
+            if (!allowDuplicates && (existing.contains(cardId) || dedup.contains(cardId))) {
+                return persistMigrationIfNeeded(snap, data,
+                    new DrawResult(existing, used, false, true, false));
             }
             // 容量护栏：单人条数与单分片 key 数达上限时保守拒绝，避免 ConfigMap 无限增长
-            if (existing.size() >= MAX_DRAWS_PER_IDENTITY || data.size() >= MAX_KEYS_PER_SHARD) {
-                return Mono.just(new DrawResult(existing, true, false, false));
+            if (used >= MAX_DRAWS_PER_IDENTITY || data.size() + snap.quarantined().size() >= MAX_KEYS_PER_SHARD) {
+                return persistMigrationIfNeeded(snap, data,
+                    new DrawResult(existing, used, true, false, false));
             }
             List<String> updated = new ArrayList<>(existing);
             updated.add(cardId);
+            if (!dedup.contains(cardId) && dedup.size() < MAX_DEDUP_IDS) {
+                dedup.add(cardId);
+            }
             try {
                 data.put(key, MAPPER.writeValueAsString(updated));
+                data.put(dedupKey, MAPPER.writeValueAsString(dedup));
+                data.put(quotaKey, String.valueOf(used + 1));
                 if (nonceKey != null) {
                     data.put(nonceKey, String.valueOf(System.currentTimeMillis()));
                 }
             } catch (Exception e) {
                 return Mono.error(e);
             }
-            data.keySet().removeIf(k -> !isCurrentKey(k));
-            return saveShard(snap.cm(), data)
+            return saveShard(snap.cm(), snap.quarantined(), data)
                 .then(Mono.defer(this::cleanupOldShardsSafely))
-                .thenReturn(new DrawResult(updated, false, false, false));
+                .thenReturn(new DrawResult(updated, used + 1, false, false, false));
         }).onErrorResume(e -> retryable(attempt, e)
             ? Mono.delay(Duration.ofMillis(60L * (attempt + 1)))
                 .then(recordWithRetry(identity, cardId, nonce, dailyDrawLimit, allowDuplicates, attempt + 1))
             : Mono.error(e));
+    }
+
+    /** 身份键迁移只需落盘一次；即使本次抽卡被去重/额度拒绝也持久化迁移结果。 */
+    private Mono<DrawResult> persistMigrationIfNeeded(ShardSnapshot snap,
+                                                      Map<String, String> data, DrawResult result) {
+        return snap.migrated()
+            ? saveShard(snap.cm(), snap.quarantined(), data).thenReturn(result)
+            : Mono.just(result);
     }
 
     private static boolean isFreshNonce(String claimedAt) {
@@ -260,50 +369,186 @@ public class CardFlipDrawStore {
 
     /**
      * 优先读当日分片；分片尚不存在时继承旧单 CM 中的当日数据，保证切换当天额度不丢失。
-     * 对当日全部键值先做完整性校验，任何解析失败直接向上传播，绝不按空表继续。
+     * 升级时迁移旧 acct+IP 身份键；单条损坏隔离告警，仅当前身份的额度/去重/幂等键损坏时 fail-closed。
      */
     private Mono<ShardSnapshot> loadShard() {
+        return loadShard(Set.of());
+    }
+
+    private Mono<ShardSnapshot> loadShard(Set<String> protectedKeys) {
         return client.fetch(ConfigMap.class, shardName())
             .map(cm -> new ShardSnapshot(cm, toDataMap(cm)))
             .switchIfEmpty(Mono.defer(() -> client.fetch(ConfigMap.class, CONFIG_MAP_NAME)
                 .map(legacy -> new ShardSnapshot(null, toDataMap(legacy)))
                 .defaultIfEmpty(new ShardSnapshot(null, new HashMap<>()))))
             .map(snap -> {
-                validateCurrentData(snap.data());
-                return snap;
+                Map<String, String> data = new HashMap<>(snap.data());
+                boolean migrated = migrateLegacyAccountKeys(data);
+                ShardSnapshot validated = validateCurrentData(data, protectedKeys, snap.cm());
+                return new ShardSnapshot(validated.cm(), validated.data(),
+                    validated.quarantined(), migrated || validated.migrated());
             });
     }
 
-    private static void validateCurrentData(Map<String, String> data) {
-        String prefix = "v2|" + today() + "|";
-        for (var entry : data.entrySet()) {
-            String key = entry.getKey();
-            if (key == null || !key.startsWith(prefix)) {
+    /** HALO-292：把 1.2.4 及以前的 acct-&lt;hash&gt;-&lt;ip8&gt; 当日明细/去重/额度并入 acct-&lt;hash&gt;。 */
+    static boolean migrateLegacyAccountKeys(Map<String, String> data) {
+        boolean migrated = false;
+        for (String key : new ArrayList<>(data.keySet())) {
+            if (!isCurrentKey(key)) {
                 continue;
             }
-            if (key.startsWith(noncePrefix())) {
-                parseNonceTimestamp(entry.getValue());
+            String withoutPrefix = key.substring(todayPrefix().length());
+            String kind;
+            String identity;
+            if (key.startsWith(quotaPrefix())) {
+                kind = "q|";
+                identity = withoutPrefix.substring("q|".length());
+            } else if (key.startsWith(dedupPrefix())) {
+                kind = "dedup|";
+                identity = withoutPrefix.substring("dedup|".length());
+            } else if (key.startsWith(noncePrefix())) {
+                kind = "nonce|";
+                identity = withoutPrefix.substring("nonce|".length());
             } else {
-                parseList(entry.getValue(), key);
+                kind = "";
+                identity = withoutPrefix;
+            }
+            Matcher matcher = LEGACY_ACCOUNT_PATTERN.matcher(identity);
+            if (!matcher.matches()) {
+                continue;
+            }
+            String targetIdentity = "acct-" + matcher.group(1);
+            String targetKey = todayPrefix() + kind + targetIdentity;
+            String oldValue = data.get(key);
+            String currentValue = data.get(targetKey);
+            String merged;
+            if (currentValue == null || currentValue.isBlank()) {
+                merged = oldValue;
+            } else if ("q".equals(kind)) {
+                merged = String.valueOf(Math.max(
+                    parseQuota(currentValue, targetKey), parseQuota(oldValue, key)));
+            } else if ("nonce".equals(kind)) {
+                continue;
+            } else {
+                var set = new LinkedHashSet<>(parseList(currentValue, targetKey));
+                set.addAll(parseList(oldValue, key));
+                merged = writeJson(new ArrayList<>(set));
+            }
+            data.remove(key);
+            data.put(targetKey, merged);
+            migrated = true;
+        }
+        return migrated;
+    }
+
+    /** 校验当日键：非当前身份的损坏条目隔离保留；protectedKeys 中的损坏条目 fail-closed。 */
+    private static ShardSnapshot validateCurrentData(Map<String, String> data,
+                                                     Set<String> protectedKeys, ConfigMap cm) {
+        Map<String, String> quarantined = new HashMap<>();
+        for (var entry : data.entrySet()) {
+            String key = entry.getKey();
+            if (!isCurrentKey(key)) {
+                continue;
+            }
+            try {
+                parseCurrentValue(key, entry.getValue());
+            } catch (Exception e) {
+                if (protectedKeys.contains(key)) {
+                    log.error("[cardflip] 当前身份的关键抽卡数据损坏，fail-closed 拒绝操作 key={}: {}",
+                        key, e.toString());
+                    throw new IllegalStateException("抽卡数据损坏，请人工检查 " + CONFIG_MAP_NAME, e);
+                }
+                log.error("[cardflip] 隔离单条损坏抽卡数据（不影响其他用户，可在后台清理）key={}: {}",
+                    key, e.toString());
+                quarantined.put(key, entry.getValue());
             }
         }
+        quarantined.keySet().forEach(data::remove);
+        return new ShardSnapshot(cm, data, quarantined, false);
+    }
+
+    private static void parseCurrentValue(String key, String raw) {
+        if (key.startsWith(noncePrefix())) {
+            parseNonceTimestamp(raw);
+        } else if (key.startsWith(quotaPrefix())) {
+            parseQuota(raw, key);
+        } else {
+            parseList(raw, key);
+        }
+    }
+
+    private static List<String> findCorruptKeys(Map<String, String> data) {
+        List<String> bad = new ArrayList<>();
+        for (var entry : data.entrySet()) {
+            String key = entry.getKey();
+            if (!isCurrentKey(key)) {
+                continue;
+            }
+            try {
+                parseCurrentValue(key, entry.getValue());
+            } catch (Exception e) {
+                bad.add(key);
+            }
+        }
+        return bad;
+    }
+
+    /** 后台自助修复通道：删除当日损坏条目，保留正常记录，返回清理条数。 */
+    public Mono<Integer> repairCorruptedRecords() {
+        return repairWithRetry(0);
+    }
+
+    private Mono<Integer> repairWithRetry(int attempt) {
+        return client.fetch(ConfigMap.class, shardName())
+            .switchIfEmpty(Mono.defer(() -> client.fetch(ConfigMap.class, CONFIG_MAP_NAME)))
+            .flatMap(cm -> {
+                Map<String, String> data = toDataMap(cm);
+                List<String> bad = findCorruptKeys(data);
+                if (bad.isEmpty()) {
+                    return Mono.just(0);
+                }
+                for (String key : bad) {
+                    data.remove(key);
+                    log.warn("[cardflip] 后台清理损坏抽卡记录条目 key={}", key);
+                }
+                boolean legacy = cm.getMetadata() != null
+                    && CONFIG_MAP_NAME.equals(cm.getMetadata().getName());
+                return saveShard(legacy ? null : cm, Map.of(), data).thenReturn(bad.size());
+            })
+            .defaultIfEmpty(0)
+            .onErrorResume(e -> retryable(attempt, e)
+                ? Mono.delay(Duration.ofMillis(60L * (attempt + 1)))
+                    .then(repairWithRetry(attempt + 1))
+                : Mono.error(e));
     }
 
     private static Map<String, String> toDataMap(ConfigMap cm) {
         return cm.getData() == null ? new HashMap<>() : new HashMap<>(cm.getData());
     }
 
+    private static String writeJson(List<String> list) {
+        try {
+            return MAPPER.writeValueAsString(list);
+        } catch (Exception e) {
+            throw new IllegalStateException("抽卡记录序列化失败", e);
+        }
+    }
+
     /** 只写入本次 fetch 的分片实体（update）或在分片缺失时创建（create），绝不覆盖其它实体快照。 */
-    private Mono<ConfigMap> saveShard(ConfigMap existing, Map<String, String> data) {
+    private Mono<ConfigMap> saveShard(ConfigMap existing, Map<String, String> quarantined,
+                                      Map<String, String> data) {
+        Map<String, String> merged = new HashMap<>(quarantined);
+        merged.putAll(data);
+        merged.keySet().removeIf(k -> !isCurrentKey(k));
         if (existing != null) {
-            existing.setData(data);
+            existing.setData(merged);
             return client.update(existing);
         }
         var cm = new ConfigMap();
         var metadata = new Metadata();
         metadata.setName(shardName());
         cm.setMetadata(metadata);
-        cm.setData(data);
+        cm.setData(merged);
         return client.create(cm);
     }
 

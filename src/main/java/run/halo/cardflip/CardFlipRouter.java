@@ -5,13 +5,19 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.Sort;
@@ -50,11 +56,15 @@ import run.halo.app.extension.Watcher;
  * 不接受客户端自报 device。PluginGoodnight 缺失/停用时只读接口优雅降级而不返回 500。</p>
  */
 @Component
-public class CardFlipRouter implements RouterFunction<ServerResponse> {
+public class CardFlipRouter implements RouterFunction<ServerResponse>, AutoCloseable {
 
     private static final String PREFIX = "/cardflip";
     private static final String BASE_DIR = "static/cardflip/";
     private static final String BASE_TAG = "<base href=\"/cardflip/\">";
+    /** 报名回执防伪码口径与 PluginGoodnight 的 SignupReceiptMailService 一致，作为 my-card 所有权凭证。 */
+    private static final ZoneId ZONE_SHANGHAI = ZoneId.of("Asia/Shanghai");
+    private static final DateTimeFormatter STAMP_FMT = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
+    private static final String CIPHER = "QWERTYUIOP";
 
     private static final Map<String, MediaType> MEDIA_TYPES = Map.ofEntries(
         Map.entry("html", MediaType.TEXT_HTML),
@@ -77,17 +87,29 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
 
     /** 报名卡池短时缓存，避免每次请求全量扫 Signup；上限 15 秒，报名撤回/新增/修改时由 Watcher 即时失效。 */
     private static final Duration SIGNUP_CACHE_TTL = Duration.ofSeconds(15);
-    /** 静态资源内容与 ETag 缓存：按访问顺序 LRU + 单文件与总条目上限，避免无界增长。 */
+    /** 静态资源内容与 ETag 缓存：按访问顺序 LRU + 单文件/条目/总字节上限，避免无界增长。 */
     private static final int MAX_ASSET_CACHE_ENTRIES = 128;
     private static final int MAX_ASSET_CACHE_BYTES = 4 * 1024 * 1024;
+    private static final int MAX_ASSET_CACHE_TOTAL_BYTES = 16 * 1024 * 1024;
     private static final Logger log = LoggerFactory.getLogger(CardFlipRouter.class);
     private volatile SignupCache signupCache;
+    private volatile LetterCountCache letterCountCache;
     private final Map<String, CachedAsset> assetCache = new LinkedHashMap<>(16, 0.75f, true);
+    private int assetCacheBytes;
+    /** 总字节上限（可测注入点，默认 16MB）。 */
+    int assetCacheTotalLimit = MAX_ASSET_CACHE_TOTAL_BYTES;
+    private final SignupCacheWatcher watcher;
 
     /** 简单固定窗口限流：各接口按 IP 分桶，防脚本高频刷取。 */
     private final Map<String, RateWindow> rateWindows = new ConcurrentHashMap<>();
 
     private record SignupCache(List<SignupView> signups, long expiresAt) {
+        boolean isValid() {
+            return System.currentTimeMillis() < expiresAt;
+        }
+    }
+
+    private record LetterCountCache(long count, long expiresAt) {
         boolean isValid() {
             return System.currentTimeMillis() < expiresAt;
         }
@@ -125,8 +147,9 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
         this.setting = setting;
         this.drawStore = drawStore;
         this.statsStore = statsStore;
+        this.watcher = new SignupCacheWatcher(this::invalidateSignupCache);
         try {
-            client.watch(new SignupCacheWatcher(this::invalidateSignupCache));
+            client.watch(watcher);
         } catch (Exception e) {
             log.warn("注册报名变更监听失败，卡池缓存仅按 TTL 失效: {}", e.toString());
         }
@@ -137,15 +160,34 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             .build();
     }
 
-    /** 报名撤回/新增/修改时立即失效卡池缓存，避免最长 15 秒的公开延迟。 */
-    public void invalidateSignupCache() {
-        signupCache = null;
+    /** Spring bean 销毁（插件停用/重载）时注销 Watcher，避免累积旧 Router 引用。 */
+    @Override
+    public void close() {
+        watcher.dispose();
+        invalidateSignupCache();
+        synchronized (assetCache) {
+            assetCache.clear();
+            assetCacheBytes = 0;
+        }
+        rateWindows.clear();
     }
 
-    /** 监听 Goodnight Signup 变更并即时失效卡池缓存（HALO-242）。 */
-    private static final class SignupCacheWatcher implements Watcher {
+    SignupCacheWatcher watcher() {
+        return watcher;
+    }
+
+    /** 报名撤回/新增/修改时立即失效卡池与来信计数缓存，避免最长 15 秒的公开延迟。 */
+    public void invalidateSignupCache() {
+        signupCache = null;
+        letterCountCache = null;
+    }
+
+    /** 监听 Goodnight Signup 变更并即时失效卡池缓存（HALO-242 / HALO-287）。 */
+    static final class SignupCacheWatcher implements Watcher {
 
         private final Runnable onInvalidate;
+        private final AtomicBoolean disposed = new AtomicBoolean(false);
+        private volatile Runnable disposeHook;
 
         private SignupCacheWatcher(Runnable onInvalidate) {
             this.onInvalidate = onInvalidate;
@@ -153,32 +195,49 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
 
         @Override
         public void onAdd(Extension extension) {
-            if (isSignup(extension)) {
+            if (!isDisposed() && isSignup(extension)) {
                 onInvalidate.run();
             }
         }
 
         @Override
         public void onUpdate(Extension oldExtension, Extension newExtension) {
-            if (isSignup(newExtension)) {
+            if (!isDisposed() && isSignup(newExtension)) {
                 onInvalidate.run();
             }
         }
 
         @Override
         public void onDelete(Extension extension) {
-            if (isSignup(extension)) {
+            if (!isDisposed() && isSignup(extension)) {
                 onInvalidate.run();
             }
         }
 
         @Override
+        public void registerDisposeHook(Runnable hook) {
+            if (isDisposed()) {
+                if (hook != null) {
+                    hook.run();
+                }
+                return;
+            }
+            this.disposeHook = hook;
+        }
+
+        @Override
         public void dispose() {
+            if (disposed.compareAndSet(false, true)) {
+                Runnable hook = disposeHook;
+                if (hook != null) {
+                    hook.run();
+                }
+            }
         }
 
         @Override
         public boolean isDisposed() {
-            return true;
+            return disposed.get();
         }
 
         private static boolean isSignup(Extension extension) {
@@ -279,13 +338,37 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
         if (bytes.length <= MAX_ASSET_CACHE_BYTES) {
             synchronized (assetCache) {
                 assetCache.put(classpathLocation, asset);
-                while (assetCache.size() > MAX_ASSET_CACHE_ENTRIES) {
-                    String oldest = assetCache.keySet().iterator().next();
-                    assetCache.remove(oldest);
-                }
+                assetCacheBytes += bytes.length;
+                evictAssetCache();
             }
         }
         return asset;
+    }
+
+    /** 按 LRU 淘汰，保证条目数、单文件与总字节缓存均有上界（HALO-242）。 */
+    private void evictAssetCache() {
+        while (!assetCache.isEmpty()
+            && (assetCache.size() > MAX_ASSET_CACHE_ENTRIES
+                || assetCacheBytes > assetCacheTotalLimit)) {
+            String oldest = assetCache.keySet().iterator().next();
+            CachedAsset removed = assetCache.remove(oldest);
+            if (removed != null) {
+                assetCacheBytes -= removed.bytes().length;
+            }
+        }
+    }
+
+    /** 供单测断言资产缓存总字节有界。 */
+    int assetCacheEntryCount() {
+        synchronized (assetCache) {
+            return assetCache.size();
+        }
+    }
+
+    int assetCacheTotalBytes() {
+        synchronized (assetCache) {
+            return assetCacheBytes;
+        }
     }
 
     /* ---------------- 只读数据接口 ---------------- */
@@ -295,10 +378,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
         if (!rateAllowed("cards:" + ip, 60)) {
             return degradeCards("请求过于频繁，请稍后重试");
         }
-        // letter 正文不进卡池，只取计数，避免全量加载来信内容。
-        var letterCountMono = client.countBy(GoodnightLetterView.class, ListOptions.builder().build())
-            .defaultIfEmpty(0L);
-        return Mono.zip(letterCountMono, signups())
+        return Mono.zip(letterCount(), signups())
             .map(tuple -> assemble(tuple.getT1(), tuple.getT2()))
             .flatMap(body -> ServerResponse.ok()
                 .contentType(MediaType.APPLICATION_JSON)
@@ -323,20 +403,21 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             return failClosedState();
         }
         return identityOf(request).flatMap(identity -> Mono.zip(
-                setting.get(), setting.copy(), drawStore.drawnToday(identity)))
+                setting.get(), setting.copy(), drawStore.drawnToday(identity), drawStore.usedToday(identity)))
             .flatMap(tuple -> {
                 var cfg = tuple.getT1();
                 var copy = tuple.getT2();
                 var drawn = tuple.getT3();
+                int used = tuple.getT4();
                 var body = new LinkedHashMap<String, Object>();
                 body.put("dailyDrawLimit", cfg.getDailyDrawLimit());
                 body.put("allowDuplicates", cfg.isAllowDuplicates());
                 body.put("allowResetArchive", cfg.isAllowResetArchive());
                 body.put("quotaExhaustedMessage", cfg.getQuotaExhaustedMessage());
-                body.put("usedToday", drawn.size());
+                body.put("usedToday", used);
                 body.put("drawnIds", drawn);
                 body.put("remaining", cfg.getDailyDrawLimit() <= 0 ? -1
-                    : Math.max(0, cfg.getDailyDrawLimit() - drawn.size()));
+                    : Math.max(0, cfg.getDailyDrawLimit() - used));
                 var copyBody = new LinkedHashMap<String, Object>();
                 copyBody.put("tearHint", copy.getTearHint());
                 copyBody.put("hintEnter", copy.getHintEnter());
@@ -390,9 +471,9 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                                 cfg.getDailyDrawLimit(), cfg.isAllowDuplicates())
                             .flatMap(result -> {
                                 var resp = new LinkedHashMap<String, Object>();
-                                resp.put("usedToday", result.drawn().size());
+                                resp.put("usedToday", result.usedToday());
                                 resp.put("remaining", cfg.getDailyDrawLimit() <= 0 ? -1
-                                    : Math.max(0, cfg.getDailyDrawLimit() - result.drawn().size()));
+                                    : Math.max(0, cfg.getDailyDrawLimit() - result.usedToday()));
                                 resp.put("allowDuplicates", cfg.isAllowDuplicates());
                                 if (result.duplicateRequest()) {
                                     resp.put("ok", false);
@@ -441,7 +522,8 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
 
     /**
      * POST 按邮箱查本人卡（经 {@code /apis/api.plugin.halo.run/v1alpha1/plugins/PluginCardFlip/my-card}）。
-     * 邮箱走请求体，不进访问日志；按 IP 与邮箱双重限流；响应不暴露报名实体 UUID。
+     * 邮箱与回执防伪码走请求体，不进访问日志；按 IP、邮箱双重限流，且必须提供报名回执中的
+     * receiptCode（与报名邮件/网页小票防伪码同源）证明邮箱所有权；响应不暴露报名实体 UUID。
      */
     Mono<ServerResponse> myCard(ServerRequest request) {
         var ip = ClientIpUtils.of(request);
@@ -453,13 +535,16 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             .flatMap(body -> {
                 var raw = body.get("email");
                 var email = raw == null ? "" : raw.toString().trim();
-                if (email.isEmpty() || email.length() > 254 || !email.contains("@")) {
+                var codeRaw = body.get("receiptCode");
+                var receiptCode = codeRaw == null ? "" : codeRaw.toString().trim();
+                if (email.isEmpty() || email.length() > 254 || !email.contains("@")
+                    || receiptCode.isEmpty() || receiptCode.length() > 32) {
                     return jsonResponse(Map.of("found", false));
                 }
                 if (!rateAllowed("my-card-mail:" + shortHash(email.toLowerCase(Locale.ROOT)), 5)) {
                     return jsonResponse(Map.of("found", false, "error", "rate_limited"));
                 }
-                // 按 spec.email 索引精确查询，不触发全量 Signup 扫描；同意过滤在组装时统一生效。
+                // 按 spec.email 索引精确查询，不触发全量 Signup 扫描；同意过滤与凭证校验在组装时统一生效。
                 var options = ListOptions.builder()
                     .andQuery(equal("spec.email", email.toLowerCase(Locale.ROOT)))
                     .build();
@@ -472,7 +557,8 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                         for (var signup : found) {
                             var spec = signup.getSpec();
                             if (spec == null || spec.getEmail() == null
-                                || !email.equalsIgnoreCase(spec.getEmail().trim())) {
+                                || !email.equalsIgnoreCase(spec.getEmail().trim())
+                                || !hasValidReceiptCode(signup, receiptCode)) {
                                 continue;
                             }
                             var name = signup.getMetadata().getName() == null ? "" : signup.getMetadata().getName();
@@ -500,6 +586,30 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             });
     }
 
+    /** 报名回执防伪码：14 位时间戳逐位替换为 QWERTYUIOP，仅凭邮箱无法查他人卡。 */
+    static String receiptCodeOf(Instant createdAt) {
+        if (createdAt == null) {
+            return "";
+        }
+        String digits = STAMP_FMT.format(LocalDateTime.ofInstant(createdAt, ZONE_SHANGHAI));
+        var out = new StringBuilder(digits.length());
+        for (int i = 0; i < digits.length(); i++) {
+            char c = digits.charAt(i);
+            out.append(c >= '0' && c <= '9' ? CIPHER.charAt(c - '0') : c);
+        }
+        return out.toString();
+    }
+
+    private boolean hasValidReceiptCode(SignupView signup, String candidate) {
+        var meta = signup.getMetadata();
+        if (meta == null || meta.getCreationTimestamp() == null) {
+            return false;
+        }
+        String expected = receiptCodeOf(meta.getCreationTimestamp());
+        return !expected.isEmpty() && MessageDigest.isEqual(
+            expected.getBytes(StandardCharsets.UTF_8), candidate.getBytes(StandardCharsets.UTF_8));
+    }
+
     private Map<String, Object> reject(String reason, String message) {
         var body = new LinkedHashMap<String, Object>();
         body.put("ok", false);
@@ -522,6 +632,19 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             long now = System.currentTimeMillis();
             rateWindows.entrySet().removeIf(e -> now - e.getValue().start >= 60_000L);
         }
+    }
+
+    /** 来信计数短时缓存（15 秒），与卡池缓存共用失效钩子，避免每次 cards 都 countBy。 */
+    private Mono<Long> letterCount() {
+        var cached = letterCountCache;
+        if (cached != null && cached.isValid()) {
+            return Mono.just(cached.count());
+        }
+        // letter 正文不进卡池，只取计数，避免全量加载来信内容。
+        return client.countBy(GoodnightLetterView.class, ListOptions.builder().build())
+            .defaultIfEmpty(0L)
+            .doOnNext(count -> letterCountCache = new LetterCountCache(
+                count, System.currentTimeMillis() + SIGNUP_CACHE_TTL.toMillis()));
     }
 
     /** 报名卡池短时缓存（15 秒），cards / state / record / my-card 共用，避免重复全量查询。 */

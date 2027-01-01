@@ -2373,7 +2373,7 @@ function renderBinderGrid() {
   }
 }
 
-const SELF_DRAW_NOT_FOUND = '没有查询到您的报名信息';
+const SELF_DRAW_NOT_FOUND = '没有查询到匹配的报名信息，请核对邮箱与回执防伪码';
 
 function buildSelfDrawSlot() {
   const btn = document.createElement('button');
@@ -2400,6 +2400,7 @@ function buildSelfDrawSlot() {
 /* ---------- 想抽自己的？：邮箱匹配报名信息 → 跳拆包台拆自己的卡（不占每日额度） ---------- */
 let selfMailModal = null;
 let selfMailInput = null;
+let selfMailCodeInput = null;
 let selfMailMsg = null;
 let selfMailSubmitBtn = null;
 let selfMailQuerying = false;
@@ -2414,10 +2415,12 @@ function ensureSelfMailModal() {
       '<button type="button" class="self-mail-close" aria-label="关闭">×</button>' +
       '<p class="self-mail-kicker">想抽自己的？</p>' +
       '<h3 class="self-mail-title" id="selfMailTitle">凭邮箱拆开属于你的晚安信</h3>' +
-      '<p class="self-mail-desc">输入报名时填写的邮箱，匹配到报名信息就会跳到拆包台拆你自己的那张信，不计入每日抽卡次数。</p>' +
+      '<p class="self-mail-desc">输入报名邮箱与回执防伪码（报名成功邮件/小票上的 14 位编码），核验通过才会跳到拆包台拆你自己的那张信，不计入每日抽卡次数。</p>' +
       '<form class="self-mail-form" novalidate>' +
         '<label class="self-mail-label" for="selfMailEmailInput">报名邮箱</label>' +
         '<input class="self-mail-input" id="selfMailEmailInput" type="email" inputmode="email" autocomplete="email" placeholder="请输入报名时填写的邮箱">' +
+        '<label class="self-mail-label" for="selfMailCodeInput" style="margin-top:10px">回执防伪码</label>' +
+        '<input class="self-mail-input" id="selfMailCodeInput" type="text" maxlength="32" autocomplete="off" placeholder="请输入回执邮件/小票上的 14 位防伪码">' +
         '<p class="self-mail-msg" aria-live="polite"></p>' +
         '<div class="self-mail-actions">' +
           '<button type="button" class="self-mail-btn secondary">取消</button>' +
@@ -2428,6 +2431,7 @@ function ensureSelfMailModal() {
   document.body.append(wrap);
   selfMailModal = wrap;
   selfMailInput = wrap.querySelector('#selfMailEmailInput');
+  selfMailCodeInput = wrap.querySelector('#selfMailCodeInput');
   selfMailMsg = wrap.querySelector('.self-mail-msg');
   selfMailSubmitBtn = wrap.querySelector('button[type="submit"]');
 
@@ -2465,22 +2469,29 @@ function closeSelfMailModal() {
 async function submitSelfMail() {
   if (selfMailQuerying) return;
   const email = (selfMailInput.value || '').trim();
+  const receiptCode = (selfMailCodeInput.value || '').trim();
   if (!email || !email.includes('@')) {
     selfMailMsg.textContent = '请输入有效的邮箱地址';
     selfMailMsg.className = 'self-mail-msg is-error';
     selfMailInput.focus();
     return;
   }
+  if (!receiptCode) {
+    selfMailMsg.textContent = '请输入报名回执上的防伪码';
+    selfMailMsg.className = 'self-mail-msg is-error';
+    selfMailCodeInput.focus();
+    return;
+  }
   selfMailQuerying = true;
   selfMailSubmitBtn.disabled = true;
-  selfMailMsg.textContent = '正在查询报名信息…';
+  selfMailMsg.textContent = '正在核验邮箱与防伪码…';
   selfMailMsg.className = 'self-mail-msg is-loading';
   try {
     const url = new URL('/apis/api.plugin.halo.run/v1alpha1/plugins/PluginCardFlip/my-card', location.origin);
     const res = await fetch(url, {
       method: 'POST',
       headers: { accept: 'application/json', 'content-type': 'application/json' },
-      body: JSON.stringify({ email }),
+      body: JSON.stringify({ email, receiptCode }),
       cache: 'no-store',
     });
     const data = res.ok ? await res.json() : null;
