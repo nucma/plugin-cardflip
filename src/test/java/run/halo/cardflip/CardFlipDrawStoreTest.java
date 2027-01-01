@@ -15,6 +15,7 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import run.halo.app.extension.ConfigMap;
@@ -135,5 +136,50 @@ class CardFlipDrawStoreTest {
 
         assertThat(maps).doesNotContainKey(CardFlipDrawStore.CONFIG_MAP_NAME + "-20200101");
         assertThat(maps).containsKey(shardName());
+    }
+
+    @Test
+    void parseFailureThrowsAndNeverOverwritesSnapshot() {
+        String corrupted = "{broken-json";
+        putMap(shardName(), new HashMap<>(Map.of(
+            todayKey("ip-abc"), "[\"gn-1\"]",
+            todayKey("ip-broken"), corrupted)));
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> store.recordDraw("ip-abc", "gn-2", "n1", 5, false).block())
+            .isInstanceOf(IllegalStateException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> store.drawnToday("ip-abc").block())
+            .isInstanceOf(IllegalStateException.class);
+        assertThat(maps.get(shardName()).getData().get(todayKey("ip-abc"))).isEqualTo("[\"gn-1\"]");
+        assertThat(maps.get(shardName()).getData().get(todayKey("ip-broken"))).isEqualTo(corrupted);
+    }
+
+    @Test
+    void optimisticConflictRetryMergesWithoutLostUpdate() {
+        putMap(shardName(), Map.of(todayKey("ip-abc"), "[\"gn-1\"]"));
+        AtomicLong conflicts = new AtomicLong(1);
+        Mockito.when(client.update(any(ConfigMap.class))).thenAnswer(inv -> {
+            if (conflicts.getAndDecrement() > 0) {
+                return Mono.error(new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.CONFLICT));
+            }
+            ConfigMap cm = inv.getArgument(0);
+            String name = cm.getMetadata().getName();
+            var cur = maps.get(name);
+            if (cur == null || !Objects.equals(cur.getMetadata().getVersion(),
+                cm.getMetadata().getVersion())) {
+                return Mono.error(new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.CONFLICT));
+            }
+            cm.getMetadata().setVersion(rv.incrementAndGet());
+            maps.put(name, copy(cm));
+            return Mono.just(copy(cm));
+        });
+
+        DrawResult result = store.recordDraw("ip-abc", "gn-2", "n1", 5, false).block();
+        assertThat(result).isNotNull();
+        assertThat(result.drawn()).containsExactly("gn-1", "gn-2");
+        assertThat(store.drawnToday("ip-abc").block()).containsExactly("gn-1", "gn-2");
     }
 }

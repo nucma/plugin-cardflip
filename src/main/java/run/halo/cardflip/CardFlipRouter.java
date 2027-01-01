@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.Sort;
 import org.springframework.http.CacheControl;
@@ -25,10 +26,14 @@ import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
+import static run.halo.app.extension.index.query.Queries.equal;
+
 import run.halo.app.extension.AbstractExtension;
+import run.halo.app.extension.Extension;
 import run.halo.app.extension.GVK;
 import run.halo.app.extension.ListOptions;
 import run.halo.app.extension.ReactiveExtensionClient;
+import run.halo.app.extension.Watcher;
 
 /**
  * 抽卡翻信页 + 只读/上报接口。
@@ -70,11 +75,14 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
         Map.entry("otf", MediaType.valueOf("font/otf"))
     );
 
-    /** 报名卡池短时缓存，避免每次请求全量扫 Signup；上限 15 秒。 */
+    /** 报名卡池短时缓存，避免每次请求全量扫 Signup；上限 15 秒，报名撤回/新增/修改时由 Watcher 即时失效。 */
     private static final Duration SIGNUP_CACHE_TTL = Duration.ofSeconds(15);
+    /** 静态资源内容与 ETag 缓存：按访问顺序 LRU + 单文件与总条目上限，避免无界增长。 */
+    private static final int MAX_ASSET_CACHE_ENTRIES = 128;
+    private static final int MAX_ASSET_CACHE_BYTES = 4 * 1024 * 1024;
+    private static final Logger log = LoggerFactory.getLogger(CardFlipRouter.class);
     private volatile SignupCache signupCache;
-    /** 静态资源内容与 ETag 缓存，避免重复 readAllBytes。 */
-    private final Map<String, CachedAsset> assetCache = new ConcurrentHashMap<>();
+    private final Map<String, CachedAsset> assetCache = new LinkedHashMap<>(16, 0.75f, true);
 
     /** 简单固定窗口限流：各接口按 IP 分桶，防脚本高频刷取。 */
     private final Map<String, RateWindow> rateWindows = new ConcurrentHashMap<>();
@@ -117,11 +125,68 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
         this.setting = setting;
         this.drawStore = drawStore;
         this.statsStore = statsStore;
+        try {
+            client.watch(new SignupCacheWatcher(this::invalidateSignupCache));
+        } catch (Exception e) {
+            log.warn("注册报名变更监听失败，卡池缓存仅按 TTL 失效: {}", e.toString());
+        }
         this.delegate = RouterFunctions.route()
             .GET(PREFIX + "/api/cards", this::cards)
             .GET(PREFIX + "/api/state", this::state)
             .GET(PREFIX + "/**", this::asset)
             .build();
+    }
+
+    /** 报名撤回/新增/修改时立即失效卡池缓存，避免最长 15 秒的公开延迟。 */
+    public void invalidateSignupCache() {
+        signupCache = null;
+    }
+
+    /** 监听 Goodnight Signup 变更并即时失效卡池缓存（HALO-242）。 */
+    private static final class SignupCacheWatcher implements Watcher {
+
+        private final Runnable onInvalidate;
+
+        private SignupCacheWatcher(Runnable onInvalidate) {
+            this.onInvalidate = onInvalidate;
+        }
+
+        @Override
+        public void onAdd(Extension extension) {
+            if (isSignup(extension)) {
+                onInvalidate.run();
+            }
+        }
+
+        @Override
+        public void onUpdate(Extension oldExtension, Extension newExtension) {
+            if (isSignup(newExtension)) {
+                onInvalidate.run();
+            }
+        }
+
+        @Override
+        public void onDelete(Extension extension) {
+            if (isSignup(extension)) {
+                onInvalidate.run();
+            }
+        }
+
+        @Override
+        public void dispose() {
+        }
+
+        @Override
+        public boolean isDisposed() {
+            return true;
+        }
+
+        private static boolean isSignup(Extension extension) {
+            return extension instanceof SignupView
+                || (extension != null
+                    && "Signup".equals(extension.getKind())
+                    && "goodnight.plugin.halo.run/v1alpha1".equals(extension.getApiVersion()));
+        }
     }
 
     @Override
@@ -147,6 +212,10 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
         }
         final var rel = relative;
         final var mediaType = mediaTypeOf(rel);
+        // HTML 只允许协商缓存，避免发版后 public 长缓存滞留旧页面；静态资源按 ETag 缓存 1 小时。
+        final var cacheControl = MediaType.TEXT_HTML.equals(mediaType)
+            ? CacheControl.noCache()
+            : CacheControl.maxAge(Duration.ofHours(1)).cachePublic();
         return Mono.fromCallable(() -> loadAsset(BASE_DIR + rel))
             .subscribeOn(Schedulers.boundedElastic())
             .flatMap(asset -> {
@@ -154,13 +223,13 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                 if (ifNoneMatch != null && ifNoneMatch.contains(asset.etag())) {
                     return ServerResponse.status(HttpStatus.NOT_MODIFIED)
                         .eTag(asset.etag())
-                        .cacheControl(CacheControl.maxAge(Duration.ofHours(1)).cachePublic())
+                        .cacheControl(cacheControl)
                         .build();
                 }
                 return ServerResponse.ok()
                     .contentType(mediaType)
                     .eTag(asset.etag())
-                    .cacheControl(CacheControl.maxAge(Duration.ofHours(1)).cachePublic())
+                    .cacheControl(cacheControl)
                     .bodyValue(asset.bytes());
             })
             .onErrorResume(e -> ServerResponse.notFound().build());
@@ -192,7 +261,10 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
     }
 
     private CachedAsset loadAsset(String classpathLocation) throws java.io.IOException {
-        var cached = assetCache.get(classpathLocation);
+        CachedAsset cached;
+        synchronized (assetCache) {
+            cached = assetCache.get(classpathLocation);
+        }
         if (cached != null) {
             return cached;
         }
@@ -204,7 +276,15 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
         }
         String etag = "\"" + shortHash(new String(bytes, StandardCharsets.ISO_8859_1)) + "\"";
         var asset = new CachedAsset(bytes, etag);
-        assetCache.putIfAbsent(classpathLocation, asset);
+        if (bytes.length <= MAX_ASSET_CACHE_BYTES) {
+            synchronized (assetCache) {
+                assetCache.put(classpathLocation, asset);
+                while (assetCache.size() > MAX_ASSET_CACHE_ENTRIES) {
+                    String oldest = assetCache.keySet().iterator().next();
+                    assetCache.remove(oldest);
+                }
+            }
+        }
         return asset;
     }
 
@@ -379,13 +459,17 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                 if (!rateAllowed("my-card-mail:" + shortHash(email.toLowerCase(Locale.ROOT)), 5)) {
                     return jsonResponse(Map.of("found", false, "error", "rate_limited"));
                 }
-                return Mono.zip(signups(), publicCardIds())
-                    .flatMap(tuple -> {
-                        var signups = tuple.getT1();
-                        var validIds = tuple.getT2();
-                        var rows = buildExchangeCards(signups, true);
+                // 按 spec.email 索引精确查询，不触发全量 Signup 扫描；同意过滤在组装时统一生效。
+                var options = ListOptions.builder()
+                    .andQuery(equal("spec.email", email.toLowerCase(Locale.ROOT)))
+                    .build();
+                return client.listAll(SignupView.class, options, Sort.unsorted())
+                    .collectList()
+                    .defaultIfEmpty(List.of())
+                    .map(found -> {
+                        var rows = buildExchangeCards(found, true);
                         Map<String, Object> matched = null;
-                        for (var signup : signups) {
+                        for (var signup : found) {
                             var spec = signup.getSpec();
                             if (spec == null || spec.getEmail() == null
                                 || !email.equalsIgnoreCase(spec.getEmail().trim())) {
@@ -393,7 +477,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                             }
                             var name = signup.getMetadata().getName() == null ? "" : signup.getMetadata().getName();
                             for (var row : rows) {
-                                if (name.equals(row.get("code")) && validIds.contains(String.valueOf(row.get("id")))) {
+                                if (name.equals(row.get("code"))) {
                                     matched = new LinkedHashMap<>(row);
                                     matched.remove("code");
                                     matched.remove("source");
@@ -409,8 +493,9 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                         if (matched != null) {
                             resp.put("card", matched);
                         }
-                        return jsonResponse(resp);
+                        return resp;
                     })
+                    .flatMap(this::jsonResponse)
                     .onErrorResume(e -> jsonResponse(Map.of("found", false)));
             });
     }
@@ -463,25 +548,26 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
     }
 
     /**
-     * 抽卡身份：IP 摘要 + 可选已登录账号摘要。
-     * 匿名访客按服务端可信 IP 计额度；已登录用户按账号计额度，避免 NAT 共享出口多人互相挤占。
+     * 抽卡身份：已登录用户按账号摘要（不绑 IP，避免 NAT 误伤与换 IP 刷额度），
+     * 匿名访客按服务端可信 IP 摘要（XFF 仅在可信反代下生效，见 ClientIpUtils）。
      * state 与 record 两条链路共用，保证扣减与显示一致。
      */
     private Mono<String> identityOf(ServerRequest request) {
         String ip = ClientIpUtils.of(request);
-        String ipHash = shortHash(ip);
-        String ipIdentity = "ip-" + ipHash;
         return request.principal()
-            .map(principal -> {
-                String name = principal.getName();
-                if (name == null || name.isBlank() || "anonymousUser".equals(name)
-                    || "anonymous".equalsIgnoreCase(name)) {
-                    return ipIdentity;
-                }
-                return "acct-" + shortHash(name) + "-" + ipHash.substring(0, Math.min(8, ipHash.length()));
-            })
-            .defaultIfEmpty(ipIdentity)
-            .onErrorReturn(ipIdentity);
+            .map(principal -> identityOf(ip, principal.getName()))
+            .defaultIfEmpty(identityOf(ip, null))
+            .onErrorReturn(identityOf(ip, null));
+    }
+
+    static String identityOf(String ip, String principalName) {
+        String ipIdentity = "ip-" + shortHash(ip == null ? "unknown" : ip);
+        if (principalName == null || principalName.isBlank()
+            || "anonymousUser".equals(principalName)
+            || "anonymous".equalsIgnoreCase(principalName)) {
+            return ipIdentity;
+        }
+        return "acct-" + shortHash(principalName);
     }
 
     private static String shortHash(String input) {
@@ -510,8 +596,8 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
     }
 
     /**
-     * 把交换晚安报名组装成卡片行：只收录已确认公开（SENT）且未显式拒绝公开交换的报名
-     * （exchangeSelected 为 null 表示旧数据按已同意收录，避免卡池恒空；显式 false 必须排除），
+     * 把交换晚安报名组装成卡片行：只收录已确认公开（SENT）且报名时明示同意交换（exchangeSelected=true）的记录，
+     * 未同意与存量 null 一律排除，绝不按默认同意公开寄语全文/昵称/学校；
      * 按 creationTimestamp / metadata.name 稳定排序，卡 id 由报名实体名 SHA-256 派生；
      * 默认不输出报名实体 UUID（code/source）；仅 myCard 内部匹配时可临时开启。
      */
@@ -532,8 +618,8 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
             if (!"SENT".equals(status)) {
                 continue;
             }
-            // 显式拒绝公开交换（exchangeSelected=false）的寄语绝不进入卡池
-            if (Boolean.FALSE.equals(spec.getExchangeSelected())) {
+            // 仅明示同意交换（exchangeSelected=true）的寄语进入公开卡池；存量 null 按未同意处理
+            if (!Boolean.TRUE.equals(spec.getExchangeSelected())) {
                 continue;
             }
             String entityName = signup.getMetadata() == null || signup.getMetadata().getName() == null

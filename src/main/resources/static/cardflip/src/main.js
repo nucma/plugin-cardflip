@@ -170,7 +170,8 @@ let peekAuraTimer = null;
 // 抽卡规则（后端 /api/state）：加载失败时 fail-closed 禁用抽卡，绝不视为不限次
 let drawState = null;
 let drawStateError = false;
-let drawLimitExhausted = false;
+// 首屏 /api/state 返回前 fail-closed：默认禁用抽卡，防止规则未就绪时抢跑
+let drawLimitExhausted = true;
 // 后台开关：是否允许前台用户点击「重置存档」（默认 true 兼容旧行为，/api/state 下发后生效）
 let allowResetArchive = true;
 
@@ -616,10 +617,12 @@ function renderGalleryProgress() {
   if (!packGrid) return;
   if (galleryTotal) {
     const dup = Boolean(drawState && drawState.allowDuplicates);
-    const limitNote = drawStateError
-      ? ' · 抽卡规则加载失败，暂不可抽'
-      : drawState && drawState.dailyDrawLimit > 0
-        ? ` · 今日剩 ${drawState.remaining} 包` : '';
+    const limitNote = !drawState && !drawStateError
+      ? ' · 抽卡规则加载中，暂不可抽'
+      : drawStateError
+        ? ' · 抽卡规则加载失败，暂不可抽'
+        : drawState && drawState.dailyDrawLimit > 0
+          ? ` · 今日剩 ${drawState.remaining} 包` : '';
     galleryTotal.textContent = `总图鉴 ${countOwnedInPool()} / ${CARD_POOL.length} · 4 种卡包铺满半圆 · 每次拆 1 张${limitNote}${dup ? ' · 可重复' : ''}`;
   }
 }
@@ -763,6 +766,10 @@ function flyPackToStage(btn, pack) {
 function selectPack(pack, sourceBtn) {
   if (drawLimitExhausted) {
     sound.call('click');
+    if (!drawState && !drawStateError) {
+      showPullBanner('抽卡暂不可用', '抽卡规则加载中，请稍候。', 2000);
+      return;
+    }
     if (drawStateError) {
       showPullBanner('抽卡暂不可用', '抽卡规则加载失败，请稍后刷新页面重试。', 3200);
       return;

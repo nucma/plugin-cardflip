@@ -1,5 +1,13 @@
 # 更新日志
 
+## 1.2.5 · 2027-01-01（第四轮复检总表 · 归档同步）
+
+*影响面：与 `plugin-goodnight` 内置抽卡模块行为对齐；现网运行的是晚安插件内置抽卡，本独立仓保持停用归档。*
+- 【高】`CardFlipDrawStore` 全面改为按日分片 + 单实体乐观锁增量写，解析/nonce 损坏抛错绝不按空覆盖，保留旧 ConfigMap 当日继承与 7 日分片清理。
+- 【中】`exchangeSelected` 严格 true-only；`my-card` 增加邮箱维度限流 `my-card-email:` 3/分钟；额度键 `q|`、活动键 `act|`、明细 `v2|`、幂等 `idem|` 分离，淘汰只清过期明细与活动键，绝不淘汰当日额度与幂等键。
+- 【中】卡池 15s 缓存加 Signup Watcher 即时失效与公开 `invalidateSignupCache` 钩子；静态资源 LRU 128/4MB，HTML noCache；登录身份按 `acct-SHA256`、匿名按服务端可信 IP 计数。
+- 【小】CI 去掉非冻结兜底并新增 `ui/pnpm-lock.yaml`，`pnpm install --frozen-lockfile --offline` 实测通过；28 个单测全绿。
+
 ## 1.2.4 · 2027-01-01（第三轮复检总表 · 归档同步）
 
 *影响面：与 `plugin-goodnight` 内置抽卡模块行为对齐；现网运行的是晚安插件内置抽卡，本独立仓保持停用归档。*
