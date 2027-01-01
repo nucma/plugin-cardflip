@@ -2992,3 +2992,16 @@ body.gallery-open .bottom-chrome { display: none; }
 .util-btn.util-self-btn { padding: 0 12px 0 10px; gap: 5px; font-size: 12px; font-weight: 700; }
 .util-self-btn svg { color: #e5c677; flex-shrink: 0; }
 html[data-studio-light="day"] .util-self-btn svg { color: #9b6f1a; }
+
+/* 公开展示口径明示（卡池仅收录已同意公开的 SENT 寄语） */
+.cardflip-consent-note {
+  max-width: 720px;
+  margin: 18px auto 28px;
+  padding: 10px 16px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.7;
+  color: rgba(242, 236, 255, 0.66);
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+}
+html[data-studio-light="day"] .cardflip-consent-note { color: #6a5b7d; border-top-color: rgba(42, 30, 66, 0.12); }

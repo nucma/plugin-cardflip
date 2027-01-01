@@ -3,7 +3,7 @@ plugins {
 }
 
 group = 'run.halo.cardflip'
-version = '1.2.3'
+version = '1.2.4'
 
 repositories {
     maven { url = 'https://maven.aliyun.com/repository/public' }
@@ -25,6 +25,10 @@ java {
     }
 }
 
+test {
+    useJUnitPlatform()
+}
+
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
     options.release = 21
@@ -33,11 +37,53 @@ tasks.withType(JavaCompile).configureEach {
 
 jar {
     archiveBaseName = 'plugin-cardflip'
-    archiveVersion = '1.2.3'
+    archiveVersion = '1.2.4'
     manifest {
         attributes(
-            'Plugin-Main-Class': 'run.halo.app.plugin.BasePlugin',
-            'Implementation-Title': 'plugin-cardflip'
+            'Plugin-Main-Class': 'run.halo.cardflip.CardFlipPlugin',
+            'Implementation-Title': 'plugin-cardflip',
+            'Implementation-Version': project.version
         )
     }
+}
+
+/**
+ * 版本与清单一致性门禁：plugin.yaml / build.gradle / ui/package.json 三处版本须一致，
+ * 清单不得声明 spec.enabled，manifest 入口类须为真实插件类。
+ * 仅做校验，不修改任何版本号或 requires。
+ */
+tasks.register('checkPluginMetadata') {
+    group = 'verification'
+    description = '校验插件清单版本、入口类与三处版本号一致'
+    doLast {
+        def pluginYaml = file('src/main/resources/plugin.yaml').text
+        def gradleFile = file('build.gradle').text
+        def uiPkg = file('ui/package.json').text
+        def yamlVersion = (pluginYaml =~ /(?m)^\s*version:\s*['"]?([0-9]+\.[0-9]+\.[0-9]+)/)
+        def uiVersion = (uiPkg =~ /"version"\s*:\s*"([0-9]+\.[0-9]+\.[0-9]+)"/)
+        def gradleVersion = project.version.toString()
+        if (!yamlVersion.find() || yamlVersion.group(1) != gradleVersion) {
+            throw new GradleException("plugin.yaml 版本与 build.gradle (${gradleVersion}) 不一致")
+        }
+        if (!uiVersion.find() || uiVersion.group(1) != gradleVersion) {
+            throw new GradleException("ui/package.json 版本与 build.gradle (${gradleVersion}) 不一致")
+        }
+        if (pluginYaml =~ /(?m)^\s*enabled:\s*true/) {
+            throw new GradleException('plugin.yaml 不应声明 spec.enabled: true')
+        }
+        if (!(jar.manifest.attributes['Plugin-Main-Class'] == 'run.halo.cardflip.CardFlipPlugin')) {
+            throw new GradleException('jar manifest 的 Plugin-Main-Class 必须为 CardFlipPlugin')
+        }
+        if (jar.manifest.attributes['Implementation-Version'] != gradleVersion) {
+            throw new GradleException('jar manifest 缺少正确的 Implementation-Version')
+        }
+        if (!(gradleFile.contains('Plugin-Main-Class'))) {
+            throw new GradleException('build.gradle 缺少 Plugin-Main-Class 配置')
+        }
+        println "checkPluginMetadata OK: ${gradleVersion}"
+    }
+}
+
+tasks.named('check') {
+    dependsOn 'checkPluginMetadata'
 }

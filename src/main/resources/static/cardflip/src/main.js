@@ -167,8 +167,9 @@ let forcedPackDef = null; // 「想抽自己的」邮箱匹配后指定下一包
 let bannerHideTimer = null;
 let peekAuraTimer = null;
 
-// 抽卡规则（后端 /api/state）：dailyDrawLimit / allowDuplicates / remaining 等；无后端时 null = 不限
+// 抽卡规则（后端 /api/state）：加载失败时 fail-closed 禁用抽卡，绝不视为不限次
 let drawState = null;
+let drawStateError = false;
 let drawLimitExhausted = false;
 // 后台开关：是否允许前台用户点击「重置存档」（默认 true 兼容旧行为，/api/state 下发后生效）
 let allowResetArchive = true;
@@ -194,7 +195,9 @@ const copyTexts = {
 async function refreshDrawState() {
   const s = await loadDrawState();
   drawState = s;
-  drawLimitExhausted = Boolean(s && s.dailyDrawLimit > 0 && s.remaining <= 0);
+  drawStateError = !s;
+  // /api/state 加载失败时保守禁用抽卡，避免前端 fail-open 变成不限次
+  drawLimitExhausted = drawStateError || Boolean(s && s.dailyDrawLimit > 0 && s.remaining <= 0);
   allowResetArchive = !(s && s.allowResetArchive === false);
   updateResetArchiveUi();
   if (s && s.copy) {
@@ -204,6 +207,9 @@ async function refreshDrawState() {
     applyCopyTexts();
   }
   updateDrawLimitUi();
+  if (drawStateError) {
+    showPullBanner('抽卡暂不可用', '抽卡规则加载失败，请稍后刷新页面重试。', 4200);
+  }
   return s;
 }
 
@@ -610,8 +616,10 @@ function renderGalleryProgress() {
   if (!packGrid) return;
   if (galleryTotal) {
     const dup = Boolean(drawState && drawState.allowDuplicates);
-    const limitNote = drawState && drawState.dailyDrawLimit > 0
-      ? ` · 今日剩 ${drawState.remaining} 包` : '';
+    const limitNote = drawStateError
+      ? ' · 抽卡规则加载失败，暂不可抽'
+      : drawState && drawState.dailyDrawLimit > 0
+        ? ` · 今日剩 ${drawState.remaining} 包` : '';
     galleryTotal.textContent = `总图鉴 ${countOwnedInPool()} / ${CARD_POOL.length} · 4 种卡包铺满半圆 · 每次拆 1 张${limitNote}${dup ? ' · 可重复' : ''}`;
   }
 }
@@ -755,6 +763,10 @@ function flyPackToStage(btn, pack) {
 function selectPack(pack, sourceBtn) {
   if (drawLimitExhausted) {
     sound.call('click');
+    if (drawStateError) {
+      showPullBanner('抽卡暂不可用', '抽卡规则加载失败，请稍后刷新页面重试。', 3200);
+      return;
+    }
     const msg = (drawState && drawState.quotaExhaustedMessage) || '今日抽卡次数已用完，明天再来吧。';
     showPullBanner('抽卡次数已用完', msg, 3200);
     return;

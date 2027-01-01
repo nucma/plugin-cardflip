@@ -6,8 +6,10 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.server.RouterFunction;
@@ -26,12 +28,19 @@ import run.halo.app.extension.ReactiveExtensionClient;
  * <p>挂在独立 API 组 {@code /apis/api.cardflip.halo.run/v1alpha1/...} 下（与公开前台接口隔离）：
  * Halo 对该前缀执行登录 + RBAC 鉴权，规则见 {@code extensions/roleTemplate.yaml}，
  * 匿名访客与未授权角色均返回 401/403/302，只有管理员能访问。</p>
+ *
+ * <p>所有写入按白名单校字段、严格校验布尔/数值、错误信息脱敏，且仅在乐观锁冲突时重试。</p>
  */
 @Component
 public class CardFlipAdminEndpoint implements CustomEndpoint {
 
     private static final String SETTINGS_CM = "plugin-cardflip-configmap";
     private static final int MAX_TEXT_LEN = 200;
+    private static final int MAX_PAGE_URL_LEN = 500;
+    private static final int MAX_DAILY_LIMIT = 100000;
+    private static final int MAX_ATTEMPTS = 5;
+    private static final Set<String> BASIC_KEYS = Set.of(
+        "dailyDrawLimit", "allowDuplicates", "allowResetArchive", "quotaExhaustedMessage", "pageUrl");
     private static final Logger log = LoggerFactory.getLogger(CardFlipAdminEndpoint.class);
     private static final ObjectMapper MAPPER = new ObjectMapper()
         .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
@@ -40,7 +49,7 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
     private final CardFlipDrawStore drawStore;
     private final CardFlipStatsStore statsStore;
 
-    public CardFlipAdminEndpoint(ReactiveExtensionClient client, CardFlipSetting setting,
+    public CardFlipAdminEndpoint(ReactiveExtensionClient client,
                                  CardFlipDrawStore drawStore, CardFlipStatsStore statsStore) {
         this.client = client;
         this.drawStore = drawStore;
@@ -70,47 +79,95 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
                 Mono.just(today),
                 readAllowResetArchiveRaw()
             ))
-            .flatMap(t -> buildStatsBody(t.getT1().totalDrawCount(), t.getT1().updatedAt(), t.getT2(), t.getT3()))
-            .flatMap(this::okJson);
+            .flatMap(t -> {
+                var stats = t.getT1();
+                var body = buildStatsBody(stats.isUnknown() ? null : stats.totalDrawCount(),
+                    stats.updatedAt(), t.getT2(), t.getT3());
+                if (stats.corrupted()) {
+                    body.put("statsStatus", "corrupted");
+                    body.put("error", "累计统计数据异常，已保留原值且未自动回填，请人工核查");
+                } else if (stats.readFailed()) {
+                    body.put("statsStatus", "read_error");
+                    body.put("error", "累计统计读取失败，请稍后重试");
+                }
+                return okJson(body);
+            });
     }
 
     private Mono<ServerResponse> resetStats(ServerRequest request) {
         return statsStore.resetTotal()
-            .flatMap(v -> Mono.zip(statsStore.get(), drawStore.todayDrawTotal(), readAllowResetArchiveRaw()))
-            .flatMap(t -> buildStatsBody(0L, t.getT1().updatedAt(), t.getT2(), t.getT3()).map(m -> {
-                m.put("resetOk", true);
-                return m;
-            }))
-            .flatMap(this::okJson)
-            .onErrorResume(e -> errorJson(500, "重置统计失败：" + e.getMessage()));
+            .flatMap(v -> Mono.zip(Mono.just(v), drawStore.todayDrawTotal(), readAllowResetArchiveRaw()))
+            .flatMap(t -> {
+                var body = buildStatsBody(t.getT1(), "", t.getT2(), t.getT3());
+                body.put("resetOk", true);
+                return okJson(body);
+            })
+            .onErrorResume(e -> {
+                log.warn("重置累计抽卡统计失败", e);
+                return errorJson(500, "重置统计失败，请稍后重试");
+            });
     }
 
-    private Mono<Map<String, Object>> buildStatsBody(long total, String updatedAt, int today, boolean allowResetArchive) {
+    private Map<String, Object> buildStatsBody(Long total, String updatedAt, int today, boolean allowResetArchive) {
         var body = new LinkedHashMap<String, Object>();
         body.put("totalDrawCount", total);
         body.put("todayDrawCount", today);
         body.put("allowResetArchive", allowResetArchive);
         body.put("updatedAt", updatedAt == null ? "" : updatedAt);
-        return Mono.just(body);
+        return body;
     }
 
     private Mono<ServerResponse> getSettings(ServerRequest request) {
         return readSettingsMaps().flatMap(this::okJson)
-            .onErrorResume(e -> errorJson(500, "读取设置失败：" + e.getMessage()));
+            .onErrorResume(e -> {
+                log.warn("读取抽卡设置失败", e);
+                return errorJson(500, "读取设置失败，请稍后重试");
+            });
     }
 
     private Mono<ServerResponse> saveSettings(ServerRequest request) {
         return request.bodyToMono(Map.class)
             .defaultIfEmpty(Map.of())
-            .flatMap(body -> updateSettingsMaps(body, 0))
-            .flatMap(maps -> {
-                maps.put("ok", true);
-                return okJson(maps);
+            .flatMap(body -> {
+                String error = validateSettingsPatch(body);
+                if (error != null) {
+                    return errorJson(HttpStatus.BAD_REQUEST.value(), error);
+                }
+                return updateSettingsMaps(body, 0)
+                    .flatMap(maps -> {
+                        maps.put("ok", true);
+                        return okJson(maps);
+                    });
             })
             .onErrorResume(e -> {
                 log.warn("保存抽卡设置失败", e);
-                return errorJson(500, "保存设置失败：" + e.getMessage());
+                return errorJson(500, "保存设置失败，请稍后重试");
             });
+    }
+
+    /** 对显式传入的字段做严格校验；非法输入直接 400，不静默把开关关掉或把额度置 0。 */
+    private static String validateSettingsPatch(Map<?, ?> body) {
+        Object basic = body.get("basic");
+        if (basic == null) {
+            return null;
+        }
+        if (!(basic instanceof Map<?, ?> m)) {
+            return "basic 配置格式不正确";
+        }
+        if (m.containsKey("allowResetArchive") && parseStrictBool(m.get("allowResetArchive")) == null) {
+            return "allowResetArchive 必须为布尔值";
+        }
+        if (m.containsKey("allowDuplicates") && parseStrictBool(m.get("allowDuplicates")) == null) {
+            return "allowDuplicates 必须为布尔值";
+        }
+        if (m.containsKey("dailyDrawLimit")) {
+            Integer limit = parseStrictInt(m.get("dailyDrawLimit"));
+            if (limit == null || limit < 0 || limit > MAX_DAILY_LIMIT) {
+                return "dailyDrawLimit 必须为 0 到 " + MAX_DAILY_LIMIT + " 之间的整数";
+            }
+        }
+        // pageUrl 超长在 sanitizeBasic 中截断到 MAX_PAGE_URL_LEN，不拒绝整个保存请求
+        return null;
     }
 
     private Mono<Map<String, Object>> readSettingsMaps() {
@@ -149,7 +206,7 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
                 Mono<ConfigMap> write = isNew ? client.create(cm) : client.update(cm);
                 return write.map(saved -> buildSettingsMaps(saved.getData()));
             })
-            .onErrorResume(e -> attempt < 5
+            .onErrorResume(e -> CardFlipStatsStore.isOptimisticConflict(e) && attempt < MAX_ATTEMPTS
                 ? Mono.delay(Duration.ofMillis(60L * (attempt + 1))).then(updateSettingsMaps(body, attempt + 1))
                 : Mono.<Map<String, Object>>error(e));
     }
@@ -187,9 +244,14 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
         if (raw == null || raw.isBlank()) return;
         try {
             Map<?, ?> parsed = MAPPER.readValue(raw, Map.class);
-            parsed.forEach((k, v) -> target.put(String.valueOf(k), v));
-        } catch (Exception ignore) {
-            // 忽略坏 JSON，沿用默认配置
+            parsed.forEach((k, v) -> {
+                String key = String.valueOf(k);
+                if (target.containsKey(key)) {
+                    target.put(key, v);
+                }
+            });
+        } catch (Exception e) {
+            log.warn("忽略损坏的设置分组 JSON");
         }
     }
 
@@ -217,16 +279,29 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
         return m;
     }
 
+    /** 只保留白名单键，额外键绝不落盘；pageUrl 限长，文本限 200。 */
     private Map<String, Object> sanitizeBasic(Map<?, ?> patch, Map<String, Object> base) {
-        Map<String, Object> out = new LinkedHashMap<>(base);
+        Map<String, Object> out = new LinkedHashMap<>(defaultBasicMap());
+        if (base != null) {
+            base.forEach((k, v) -> {
+                if (BASIC_KEYS.contains(k)) out.put(k, v);
+            });
+        }
         if (patch != null) {
-            patch.forEach((k, v) -> out.put(String.valueOf(k), v));
+            for (String key : BASIC_KEYS) {
+                if (patch.containsKey(key)) out.put(key, patch.get(key));
+            }
         }
         out.put("dailyDrawLimit", parseNonNegativeInt(out.get("dailyDrawLimit"), 5));
-        out.put("allowDuplicates", parseBool(out.get("allowDuplicates"), false));
-        out.put("allowResetArchive", parseBool(out.get("allowResetArchive"), true));
-        out.put("quotaExhaustedMessage", cleanText(out.get("quotaExhaustedMessage"), "今日抽卡次数已用完，明天再来吧。"));
-        out.put("pageUrl", out.get("pageUrl") == null ? "" : String.valueOf(out.get("pageUrl")));
+        Boolean allowDuplicates = parseStrictBool(out.get("allowDuplicates"));
+        out.put("allowDuplicates", allowDuplicates != null ? allowDuplicates : false);
+        Boolean allowResetArchive = parseStrictBool(out.get("allowResetArchive"));
+        out.put("allowResetArchive", allowResetArchive != null ? allowResetArchive : true);
+        out.put("quotaExhaustedMessage", cleanText(out.get("quotaExhaustedMessage"),
+            "今日抽卡次数已用完，明天再来吧。"));
+        String pageUrl = out.get("pageUrl") == null ? "" : String.valueOf(out.get("pageUrl")).trim();
+        out.put("pageUrl", pageUrl.length() > MAX_PAGE_URL_LEN
+            ? pageUrl.substring(0, MAX_PAGE_URL_LEN) : pageUrl);
         return out;
     }
 
@@ -245,23 +320,36 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
         return out;
     }
 
-    private static int parseNonNegativeInt(Object v, int fallback) {
-        if (v == null) return fallback;
+    private static Integer parseStrictInt(Object v) {
+        if (v == null) return null;
+        if (v instanceof Number n) {
+            double d = n.doubleValue();
+            if (!Double.isFinite(d) || d != Math.rint(d)) return null;
+            return (int) d;
+        }
+        String s = String.valueOf(v).trim();
+        if (s.isEmpty()) return null;
         try {
-            int n = (int) Double.parseDouble(String.valueOf(v).trim());
-            return Math.max(0, Math.min(100000, n));
+            return Integer.parseInt(s);
         } catch (Exception e) {
-            return fallback;
+            return null;
         }
     }
 
-    private static boolean parseBool(Object v, boolean fallback) {
-        if (v == null) return fallback;
+    private static int parseNonNegativeInt(Object v, int fallback) {
+        Integer parsed = parseStrictInt(v);
+        if (parsed == null) return fallback;
+        return Math.max(0, Math.min(MAX_DAILY_LIMIT, parsed));
+    }
+
+    /** 严格解析布尔；"null" / 缺失 / 非布尔一律返回 null，不静默当成 false。 */
+    private static Boolean parseStrictBool(Object v) {
         if (v instanceof Boolean b) return b;
+        if (v == null) return null;
         String s = String.valueOf(v).trim();
         if ("true".equalsIgnoreCase(s)) return true;
         if ("false".equalsIgnoreCase(s)) return false;
-        return fallback;
+        return null;
     }
 
     private static String cleanText(Object v, String fallback) {
@@ -274,38 +362,48 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
         return request.bodyToMono(Map.class)
             .defaultIfEmpty(Map.of())
             .flatMap(body -> {
-                Object raw = body.get("allowResetArchive");
-                boolean value = Boolean.parseBoolean(String.valueOf(raw));
+                Boolean value = parseStrictBool(body.get("allowResetArchive"));
+                if (value == null) {
+                    return errorJson(HttpStatus.BAD_REQUEST.value(), "allowResetArchive 必须为 true 或 false");
+                }
                 return writeAllowResetArchive(value, 0)
                     .then(Mono.defer(() -> Mono.zip(statsStore.get(), drawStore.todayDrawTotal(), Mono.just(value))))
-                    .flatMap(t -> buildStatsBody(t.getT1().totalDrawCount(), t.getT1().updatedAt(), t.getT2(), t.getT3())
-                        .map(m -> {
-                            m.put("ok", true);
-                            return m;
-                        }))
-                    .flatMap(this::okJson);
+                    .flatMap(t -> {
+                        var stats = t.getT1();
+                        var resp = buildStatsBody(stats.isUnknown() ? null : stats.totalDrawCount(),
+                            stats.updatedAt(), t.getT2(), t.getT3());
+                        resp.put("ok", true);
+                        return okJson(resp);
+                    });
             })
             .onErrorResume(e -> {
                 log.warn("保存前台重置存档开关失败", e);
-                return errorJson(500, "保存开关失败：" + e.getMessage());
+                return errorJson(500, "保存开关失败，请稍后重试");
             });
     }
 
     /** 直接读 ConfigMap，避免后台保存后 informer 尚未刷新时看到旧值。 */
     private Mono<Boolean> readAllowResetArchiveRaw() {
         return client.fetch(ConfigMap.class, SETTINGS_CM)
-            .map(cm -> parseBasicBoolean(cm.getData(), true))
-            .defaultIfEmpty(true)
-            .onErrorReturn(true);
+            .map(cm -> {
+                Boolean parsed = parseBasicBoolean(cm.getData());
+                return parsed != null ? parsed : false;
+            })
+            .defaultIfEmpty(false)
+            .onErrorResume(e -> {
+                log.warn("读取前台重置存档开关失败，按保守关闭处理: {}", e.toString());
+                return Mono.just(false);
+            });
     }
 
-    private boolean parseBasicBoolean(Map<String, String> data, boolean fallback) {
-        if (data == null || data.get("basic") == null) return fallback;
+    private Boolean parseBasicBoolean(Map<String, String> data) {
+        if (data == null || data.get("basic") == null) return null;
         try {
             Map<?, ?> m = MAPPER.readValue(data.get("basic"), Map.class);
-            return parseBool(m.get("allowResetArchive"), fallback);
+            return parseStrictBool(m.get("allowResetArchive"));
         } catch (Exception e) {
-            return fallback;
+            log.warn("解析前台重置存档开关失败，按保守关闭处理");
+            return false;
         }
     }
 
@@ -320,7 +418,7 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
                 mergeRaw(data.get("basic"), basic);
                 basic.put("allowResetArchive", value);
                 try {
-                    data.put("basic", MAPPER.writeValueAsString(basic));
+                    data.put("basic", MAPPER.writeValueAsString(sanitizeBasic(basic, defaultBasicMap())));
                 } catch (Exception e) {
                     return Mono.<ConfigMap>error(e);
                 }
@@ -332,8 +430,9 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
                 return isNew ? client.create(cm) : client.update(cm);
             })
             .then()
-            .onErrorResume(e -> attempt < 5
-                ? Mono.delay(Duration.ofMillis(60L * (attempt + 1))).then(writeAllowResetArchive(value, attempt + 1))
+            .onErrorResume(e -> CardFlipStatsStore.isOptimisticConflict(e) && attempt < MAX_ATTEMPTS
+                ? Mono.delay(Duration.ofMillis(60L * (attempt + 1)))
+                    .then(writeAllowResetArchive(value, attempt + 1))
                 : Mono.error(e));
     }
 
@@ -343,6 +442,6 @@ public class CardFlipAdminEndpoint implements CustomEndpoint {
 
     private Mono<ServerResponse> errorJson(int status, String msg) {
         return ServerResponse.status(status).contentType(MediaType.APPLICATION_JSON)
-            .bodyValue(Map.of("error", msg == null ? "unknown" : msg));
+            .bodyValue(Map.of("error", msg == null ? "请求失败" : msg));
     }
 }
