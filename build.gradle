@@ -3,7 +3,7 @@ plugins {
 }
 
 group = 'run.halo.cardflip'
-version = '1.2.2'
+version = '1.2.3'
 
 repositories {
     maven { url = 'https://maven.aliyun.com/repository/public' }
@@ -33,7 +33,7 @@ tasks.withType(JavaCompile).configureEach {
 
 jar {
     archiveBaseName = 'plugin-cardflip'
-    archiveVersion = '1.2.2'
+    archiveVersion = '1.2.3'
     manifest {
         attributes(
             'Plugin-Main-Class': 'run.halo.app.plugin.BasePlugin',
