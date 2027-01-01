@@ -56,7 +56,11 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
         Map.entry("jpeg", MediaType.IMAGE_JPEG),
         Map.entry("webp", MediaType.valueOf("image/webp")),
         Map.entry("gif", MediaType.IMAGE_GIF),
-        Map.entry("ico", MediaType.valueOf("image/x-icon"))
+        Map.entry("ico", MediaType.valueOf("image/x-icon")),
+        Map.entry("woff", MediaType.valueOf("font/woff")),
+        Map.entry("woff2", MediaType.valueOf("font/woff2")),
+        Map.entry("ttf", MediaType.valueOf("font/ttf")),
+        Map.entry("otf", MediaType.valueOf("font/otf"))
     );
 
     /** 简单固定窗口限流：记录与查本人卡各一个桶，防脚本高频刷取。 */
@@ -123,7 +127,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
         if (relative.isEmpty() || "index.html".equals(relative)) {
             return ServerResponse.notFound().build();
         }
-        if (relative.contains("..")) {
+        if (relative.contains("..") || relative.contains("\\")) {
             return ServerResponse.notFound().build();
         }
         final var rel = relative;
@@ -157,8 +161,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                 .bodyValue(body))
             .onErrorResume(e -> ServerResponse.status(500)
                 .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(Map.of("error", String.valueOf(e.getMessage()), "cards",
-                    List.of())));
+                .bodyValue(Map.of("error", "加载失败，请稍后重试", "cards", List.of())));
     }
 
     /** 返回抽卡规则 + 当天已用次数 + 已抽卡片 id（供前端按钮置灰与去重）+ 前台文案。 */
@@ -190,7 +193,10 @@ public class CardFlipRouter implements RouterFunction<ServerResponse> {
                 copyBody.put("packTag", copy.getPackTag());
                 body.put("copy", copyBody);
                 return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(body);
-            });
+            })
+            .onErrorResume(e -> ServerResponse.status(500)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(Map.of("error", "加载失败，请稍后重试")));
     }
 
     /* ---------------- 写操作（供 CardFlipPublicEndpoint 以 POST /apis/... 调用） ---------------- */
