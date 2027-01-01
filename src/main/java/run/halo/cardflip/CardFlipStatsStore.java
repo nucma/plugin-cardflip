@@ -155,7 +155,8 @@ public class CardFlipStatsStore {
         Map<String, String> data = cm.getData();
         String raw = data == null ? null : data.get(DATA_KEY);
         if (raw == null || raw.isBlank()) {
-            return StatsSnapshot.absent(cm, true);
+            log.warn("累计抽卡统计 ConfigMap 存在但 stats key 缺失，按损坏处理并禁止自动回填");
+            return StatsSnapshot.corrupted(cm);
         }
         try {
             Object value = MAPPER.readValue(raw, Object.class);

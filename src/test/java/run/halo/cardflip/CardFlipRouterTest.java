@@ -88,19 +88,29 @@ class CardFlipRouterTest {
             signup("uuid-pending", "PENDING", "p@qq.com", "尚未审核的寄语内容", true),
             signup("uuid-optout", "SENT", "o@qq.com", "明确拒绝公开的寄语", false),
             signup("uuid-sent", "SENT", "s@qq.com", "已经确认公开的寄语内容", true),
-            signup("uuid-legacy", "SENT", "l@qq.com", "旧数据无同意字段按已同意收录", null));
+            signup("uuid-legacy", "SENT", "l@qq.com", "旧数据无同意字段按未同意排除", null));
 
-        var body = web().get().uri("/cardflip/api/cards").exchange()
+        var web = web();
+        var body = web.get().uri("/cardflip/api/cards").exchange()
             .expectStatus().isOk()
             .expectBody()
             .jsonPath("$.letterTasks").isEqualTo(3)
-            .jsonPath("$.count").isEqualTo(2)
+            .jsonPath("$.count").isEqualTo(1)
             .jsonPath("$.cards[0].code").doesNotExist()
             .jsonPath("$.cards[0].source").doesNotExist()
             .returnResult().getResponseBody();
         assertThat(new String(body)).contains("已经确认公开的寄语内容")
-            .contains("旧数据无同意字段按已同意收录")
-            .doesNotContain("明确拒绝公开").doesNotContain("尚未审核");
+            .doesNotContain("明确拒绝公开").doesNotContain("尚未审核").doesNotContain("旧数据无同意字段");
+
+        // 报名撤回后缓存失效钩子即时生效，无需等 15 秒 TTL
+        stubSignups();
+        web.get().uri("/cardflip/api/cards").exchange()
+            .expectStatus().isOk().expectBody().jsonPath("$.count").isEqualTo(1);
+        var router = new CardFlipRouter(client, setting, drawStore, statsStore);
+        router.invalidateSignupCache();
+        var refreshed = WebTestClient.bindToRouterFunction(router).build();
+        refreshed.get().uri("/cardflip/api/cards").exchange()
+            .expectStatus().isOk().expectBody().jsonPath("$.count").isEqualTo(0);
         verify(client, times(0)).listAll(org.mockito.ArgumentMatchers.eq(GoodnightLetterView.class),
             any(ListOptions.class), any(Sort.class));
     }
@@ -188,6 +198,37 @@ class CardFlipRouterTest {
         web.get().uri("/cardflip/api/cards").exchange().expectStatus().isEqualTo(503)
             .expectBody().jsonPath("$.degraded").isEqualTo(true)
             .jsonPath("$.cards").isEmpty();
+    }
+
+    @Test
+    void myCardUsesIndexedEmailQueryAndRequiresConsent() {
+        stubSignups(
+            signup("uuid-legacy", "SENT", "l@qq.com", "未明示同意的寄语", null),
+            signup("uuid-sent", "SENT", "s@qq.com", "公开寄语内容", true));
+        web().post().uri(BASE + "/plugins/PluginCardFlip/my-card")
+            .bodyValue(Map.of("email", "S@qq.com"))
+            .exchange().expectStatus().isOk()
+            .expectBody().jsonPath("$.found").isEqualTo(true);
+        var optionsCaptor = org.mockito.ArgumentCaptor.forClass(ListOptions.class);
+        verify(client, org.mockito.Mockito.atLeastOnce()).listAll(
+            org.mockito.ArgumentMatchers.eq(SignupView.class), optionsCaptor.capture(), any(Sort.class));
+        assertThat(optionsCaptor.getAllValues()).anyMatch(o -> o.toCondition() != null
+            && String.valueOf(o.toCondition()).contains("spec.email"));
+        web().post().uri(BASE + "/plugins/PluginCardFlip/my-card")
+            .bodyValue(Map.of("email", "l@qq.com"))
+            .exchange().expectStatus().isOk()
+            .expectBody().jsonPath("$.found").isEqualTo(false);
+    }
+
+    @Test
+    void identityUsesAccountDigestWhenLoggedInAndIpDigestForAnonymous() {
+        String accountIp1 = CardFlipRouter.identityOf("10.0.0.1", "alice");
+        String accountIp2 = CardFlipRouter.identityOf("10.0.0.2", "alice");
+        assertThat(accountIp1).startsWith("acct-").isEqualTo(accountIp2);
+        assertThat(CardFlipRouter.identityOf("10.0.0.1", "bob")).isNotEqualTo(accountIp1);
+        assertThat(CardFlipRouter.identityOf("10.0.0.1", null))
+            .isEqualTo(CardFlipRouter.identityOf("10.0.0.1", "anonymousUser"))
+            .startsWith("ip-");
     }
 
     @Test

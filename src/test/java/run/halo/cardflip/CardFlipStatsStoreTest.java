@@ -130,6 +130,27 @@ class CardFlipStatsStoreTest {
     }
 
     @Test
+    void missingStatsKeyIsTreatedAsCorruptedAndRepairableByReset() {
+        var cm = new ConfigMap();
+        var meta = new Metadata();
+        meta.setName(CardFlipStatsStore.CONFIG_MAP_NAME);
+        meta.setVersion(1L);
+        cm.setMetadata(meta);
+        cm.setData(new HashMap<>(Map.of("initializedAt", "2027-01-01T00:00:00+08:00")));
+        stored.set(cm);
+
+        assertThat(store.get().block().corrupted()).isTrue();
+        assertThat(store.get().block().isUnknown()).isTrue();
+        assertThat(store.ensureInitialized(Mono.just(50L)).block().corrupted()).isTrue();
+        assertThat(stored.get().getData()).doesNotContainKey("stats");
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> store.incrementTotal(Mono.just(50L)).block())
+            .isInstanceOf(IllegalStateException.class);
+        assertThat(store.resetTotal().block()).isEqualTo(0L);
+        assertThat(store.get().block().totalDrawCount()).isEqualTo(0L);
+    }
+
+    @Test
     void readFailureReturnsUnknownRatherThanZero() {
         fetchFails.set(true);
         TotalStats got = store.get().block();

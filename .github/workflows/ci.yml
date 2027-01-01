@@ -20,7 +20,7 @@ jobs:
       - name: Build Console UI
         working-directory: ui
         run: |
-          pnpm install --frozen-lockfile || pnpm install
+          pnpm install --frozen-lockfile
           pnpm run build
       - name: Gradle check (unit tests + metadata consistency)
         run: ./gradlew check --no-daemon
