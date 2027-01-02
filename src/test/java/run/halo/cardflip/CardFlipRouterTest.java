@@ -12,6 +12,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.domain.Sort;
 import org.springframework.test.web.reactive.server.WebTestClient;
@@ -20,6 +22,7 @@ import org.springframework.web.reactive.function.server.RouterFunctions;
 import org.springframework.web.reactive.function.server.ServerResponse;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import run.halo.app.extension.ConfigMap;
 import run.halo.app.extension.ListOptions;
 import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
@@ -35,6 +38,25 @@ class CardFlipRouterTest {
     private final CardFlipSetting setting = mock(CardFlipSetting.class);
     private final CardFlipDrawStore drawStore = mock(CardFlipDrawStore.class);
     private final CardFlipStatsStore statsStore = mock(CardFlipStatsStore.class);
+    private final AtomicReference<ConfigMap> receiptCm = new AtomicReference<>();
+
+    @BeforeEach
+    void setUpReceiptStore() {
+        receiptCm.set(null);
+        when(client.fetch(org.mockito.ArgumentMatchers.eq(ConfigMap.class),
+            org.mockito.ArgumentMatchers.eq(CardFlipRouter.RECEIPT_CODE_CM)))
+            .thenAnswer(inv -> Mono.justOrEmpty(receiptCm.get()));
+        when(client.create(any(ConfigMap.class))).thenAnswer(inv -> {
+            ConfigMap cm = inv.getArgument(0);
+            receiptCm.set(cm);
+            return Mono.just(cm);
+        });
+        when(client.update(any(ConfigMap.class))).thenAnswer(inv -> {
+            ConfigMap cm = inv.getArgument(0);
+            receiptCm.set(cm);
+            return Mono.just(cm);
+        });
+    }
 
     private WebTestClient web() {
         var router = new CardFlipRouter(client, setting, drawStore, statsStore);
@@ -173,19 +195,38 @@ class CardFlipRouterTest {
     }
 
     @Test
-    void myCardUsesPostBodyRespectsConsentAndStripsUuid() {
+    void myCardUsesRandomStoredReceiptHashAndOwnCardSkipsConsentFilter() {
         stubSignups(
-            signup("uuid-optout", "SENT", "opt@qq.com", "拒绝公开", false),
+            signup("uuid-optout", "SENT", "opt@qq.com", "拒绝公开的本人寄语", false),
+            signup("uuid-legacy", "SENT", "l@qq.com", "未明示同意的本人寄语", null),
             signup("uuid-sent", "SENT", "s@qq.com", "公开寄语内容", true));
-        String code = CardFlipRouter.receiptCodeOf(SIGNUP_CREATED);
-        web().post().uri(BASE + "/plugins/PluginCardFlip/my-card")
-            .bodyValue(Map.of("email", "S@qq.com", "receiptCode", code))
+        var router = new CardFlipRouter(client, setting, drawStore, statsStore);
+        String optCode = router.issueReceiptCode("uuid-optout", "opt@qq.com").block();
+        String sentCode = router.issueReceiptCode("uuid-sent", "s@qq.com").block();
+        assertThat(optCode).isNotBlank().isNotEqualTo(sentCode);
+        // 只存 SHA-256 哈希，不存明文；报名时间不可推导凭证（HALO-322）
+        assertThat(receiptCm.get().getData().values())
+            .containsExactlyInAnyOrder(CardFlipRouter.sha256Hex(optCode), CardFlipRouter.sha256Hex(sentCode))
+            .doesNotContain(optCode, sentCode);
+        assertThat(optCode).isNotEqualTo("QWERTYUIOPQQQQQQ").doesNotContain("QWERTYUIOP");
+
+        var web = web();
+        web.post().uri(BASE + "/plugins/PluginCardFlip/my-card")
+            .bodyValue(Map.of("email", "S@qq.com", "receiptCode", sentCode))
             .exchange().expectStatus().isOk()
             .expectBody().jsonPath("$.found").isEqualTo(true)
             .jsonPath("$.card.code").doesNotExist()
             .jsonPath("$.card.source").doesNotExist();
-        web().post().uri(BASE + "/plugins/PluginCardFlip/my-card")
-            .bodyValue(Map.of("email", "opt@qq.com", "receiptCode", code))
+        // 未同意 / 存量 null 的本人凭真实回执仍可查本人卡（HALO-122）
+        web.post().uri(BASE + "/plugins/PluginCardFlip/my-card")
+            .bodyValue(Map.of("email", "opt@qq.com", "receiptCode", optCode))
+            .exchange().expectStatus().isOk()
+            .expectBody().jsonPath("$.found").isEqualTo(true)
+            .jsonPath("$.card.body").isEqualTo("拒绝公开的本人寄语")
+            .jsonPath("$.card.code").doesNotExist();
+        // 他人凭证不可复用
+        web.post().uri(BASE + "/plugins/PluginCardFlip/my-card")
+            .bodyValue(Map.of("email", "l@qq.com", "receiptCode", optCode))
             .exchange().expectStatus().isOk()
             .expectBody().jsonPath("$.found").isEqualTo(false);
     }
@@ -209,31 +250,30 @@ class CardFlipRouterTest {
     }
 
     @Test
-    void myCardUsesIndexedEmailQueryAndRequiresConsent() {
-        stubSignups(
-            signup("uuid-legacy", "SENT", "l@qq.com", "未明示同意的寄语", null),
-            signup("uuid-sent", "SENT", "s@qq.com", "公开寄语内容", true));
-        String code = CardFlipRouter.receiptCodeOf(SIGNUP_CREATED);
-        web().post().uri(BASE + "/plugins/PluginCardFlip/my-card")
-            .bodyValue(Map.of("email", "S@qq.com", "receiptCode", code))
+    void myCardUsesIndexedEmailQueryAndSupportsAnnotationHash() {
+        var annotated = signup("uuid-annotated", "SENT", "a@qq.com", "注解同源凭证寄语", true);
+        String code = CardFlipRouter.randomReceiptCode();
+        var meta = annotated.getMetadata();
+        meta.setAnnotations(Map.of(CardFlipRouter.RECEIPT_HASH_ANNOTATION, CardFlipRouter.sha256Hex(code)));
+        stubSignups(annotated);
+        var web = web();
+        web.post().uri(BASE + "/plugins/PluginCardFlip/my-card")
+            .bodyValue(Map.of("email", "A@qq.com", "receiptCode", code))
             .exchange().expectStatus().isOk()
-            .expectBody().jsonPath("$.found").isEqualTo(true);
+            .expectBody().jsonPath("$.found").isEqualTo(true)
+            .jsonPath("$.card.body").isEqualTo("注解同源凭证寄语");
         var optionsCaptor = org.mockito.ArgumentCaptor.forClass(ListOptions.class);
         verify(client, org.mockito.Mockito.atLeastOnce()).listAll(
             org.mockito.ArgumentMatchers.eq(SignupView.class), optionsCaptor.capture(), any(Sort.class));
         assertThat(optionsCaptor.getAllValues()).anyMatch(o -> o.toCondition() != null
             && String.valueOf(o.toCondition()).contains("spec.email"));
-        web().post().uri(BASE + "/plugins/PluginCardFlip/my-card")
-            .bodyValue(Map.of("email", "l@qq.com", "receiptCode", code))
+        // 仅凭邮箱或错误凭证不得查他人卡（HALO-122）
+        web.post().uri(BASE + "/plugins/PluginCardFlip/my-card")
+            .bodyValue(Map.of("email", "A@qq.com"))
             .exchange().expectStatus().isOk()
             .expectBody().jsonPath("$.found").isEqualTo(false);
-        // 仅凭邮箱无回执凭证不得查他人卡（HALO-122）
-        web().post().uri(BASE + "/plugins/PluginCardFlip/my-card")
-            .bodyValue(Map.of("email", "S@qq.com"))
-            .exchange().expectStatus().isOk()
-            .expectBody().jsonPath("$.found").isEqualTo(false);
-        web().post().uri(BASE + "/plugins/PluginCardFlip/my-card")
-            .bodyValue(Map.of("email", "S@qq.com", "receiptCode", "WRONGCODE12345"))
+        web.post().uri(BASE + "/plugins/PluginCardFlip/my-card")
+            .bodyValue(Map.of("email", "A@qq.com", "receiptCode", "WRONGCODE12345"))
             .exchange().expectStatus().isOk()
             .expectBody().jsonPath("$.found").isEqualTo(false);
     }
@@ -324,6 +364,19 @@ class CardFlipRouterTest {
     }
 
     @Test
+    void stateFailsClosedWhenOwnQuotaDataIsCorrupted() {
+        var cfg = new CardFlipSetting.BasicConfig();
+        cfg.setDailyDrawLimit(5);
+        when(setting.get()).thenReturn(Mono.just(cfg));
+        when(setting.copy()).thenReturn(Mono.just(new CardFlipSetting.CopyConfig()));
+        when(drawStore.drawnToday(any())).thenReturn(Mono.error(new IllegalStateException("quota corrupted")));
+        when(drawStore.usedToday(any())).thenReturn(Mono.error(new IllegalStateException("quota corrupted")));
+
+        web().get().uri("/cardflip/api/state").exchange().expectStatus().isEqualTo(503)
+            .expectBody().jsonPath("$.degraded").isEqualTo(true);
+    }
+
+    @Test
     void stateUsesIndependentQuotaCountRatherThanTruncatedDetailSize() {
         var cfg = new CardFlipSetting.BasicConfig();
         cfg.setDailyDrawLimit(5);
@@ -336,6 +389,39 @@ class CardFlipRouterTest {
             .expectBody().jsonPath("$.usedToday").isEqualTo(4)
             .jsonPath("$.remaining").isEqualTo(1)
             .jsonPath("$.drawnIds.length()").isEqualTo(1);
+    }
+
+    @Test
+    void rateWindowSlidesAndResetsAfter60Seconds() {
+        var router = new CardFlipRouter(client, setting, drawStore, statsStore);
+        long t0 = 1_700_000_000_000L;
+        assertThat(router.rateAllowed("state:1.1.1.1", 2, t0)).isTrue();
+        assertThat(router.rateAllowed("state:1.1.1.1", 2, t0 + 1_000L)).isTrue();
+        assertThat(router.rateAllowed("state:1.1.1.1", 2, t0 + 2_000L)).isFalse();
+        // 窗口到期后重置起点与计数，新窗口仍按 limit 限流（HALO-326）
+        assertThat(router.rateAllowed("state:1.1.1.1", 2, t0 + 60_000L)).isTrue();
+        assertThat(router.rateAllowed("state:1.1.1.1", 2, t0 + 61_000L)).isTrue();
+        assertThat(router.rateAllowed("state:1.1.1.1", 2, t0 + 62_000L)).isFalse();
+        assertThat(router.rateAllowed("state:1.1.1.1", 2, t0 + 200_000L)).isTrue();
+        assertThat(router.rateAllowed("state:1.1.1.1", 2, t0 + 201_000L)).isTrue();
+        assertThat(router.rateAllowed("state:1.1.1.1", 2, t0 + 202_000L)).isFalse();
+    }
+
+    @Test
+    void recordRequiresNonceToPreventRetryDoubleCounting() {
+        stubSignups(signup("uuid-sent", "SENT", "s@qq.com", "公开寄语内容", true));
+        var cfg = new CardFlipSetting.BasicConfig();
+        cfg.setDailyDrawLimit(5);
+        when(setting.get()).thenReturn(Mono.just(cfg));
+        var web = web();
+        String realId = new String(web.get().uri("/cardflip/api/cards").exchange()
+            .expectStatus().isOk().expectBody().jsonPath("$.cards[0].id").isNotEmpty()
+            .returnResult().getResponseBody()).replaceAll(".*\"id\":\"([^\"]+)\".*", "$1");
+        web.post().uri(BASE + "/plugins/PluginCardFlip/records")
+            .bodyValue(Map.of("cardId", realId))
+            .exchange().expectStatus().isOk()
+            .expectBody().jsonPath("$.reason").isEqualTo("missing_nonce");
+        verify(drawStore, org.mockito.Mockito.never()).recordDraw(any(), any(), any(), any(Integer.class), any(Boolean.class));
     }
 
     @Test

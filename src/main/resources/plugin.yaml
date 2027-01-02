@@ -6,7 +6,7 @@ metadata:
   # 改小写会导致存量安装无法升级与路由失效；独立仓自 1.2.2 起只读归档，故维持原名不迁移。
   name: PluginCardFlip
 spec:
-  version: 1.2.6
+  version: 1.2.7
   # 平台硬约束：不设 requires 上界（2.27+ 向后兼容，设置上界会误挡后续小版本）。
   # 等价缓解：CardFlipRouter 对 Goodnight 缺失/停用做 503 降级、state fail-closed、
   # checkPluginMetadata 门禁校验证书版本与 manifest 入口类。

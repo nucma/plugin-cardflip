@@ -230,6 +230,75 @@ class CardFlipDrawStoreTest {
     }
 
     @Test
+    void legacyAndNewAccountKeysCoexistWithoutExceptionAndCorruptLegacyIsIsolated() {
+        String acct = "b".repeat(32);
+        String legacy = "acct-" + acct + "-cafebabe";
+        String newIdentity = "acct-" + acct;
+        putMap(shardName(), new HashMap<>(Map.of(
+            todayKey(legacy), "[\"gn-1\"]",
+            todayKey("dedup|" + legacy), "[\"gn-1\"]",
+            todayKey("q|" + legacy), "2",
+            todayKey(newIdentity), "[\"gn-2\"]",
+            todayKey("dedup|" + newIdentity), "[\"gn-2\"]",
+            todayKey("q|" + newIdentity), "3",
+            todayKey("acct-" + "c".repeat(32) + "-deadbeef"), "{broken-legacy")));
+
+        // HALO-327：旧 q| 与新 q| 并存必须按 max 合并，不再因 kind 比较错误抛异常；
+        // 损坏的 legacy 条目走同一隔离通道，不影响他人抽卡（HALO-294）
+        assertThat(store.usedToday(newIdentity).block()).isEqualTo(3);
+        assertThat(store.drawnToday(newIdentity).block()).containsExactlyInAnyOrder("gn-1", "gn-2");
+        DrawResult duplicate = store.recordDraw(newIdentity, "gn-1", "n1", 5, false).block();
+        assertThat(duplicate.duplicate()).isTrue();
+        assertThat(duplicate.usedToday()).isEqualTo(3);
+
+        DrawResult ok = store.recordDraw("ip-other", "gn-3", "n2", 5, false).block();
+        assertThat(ok.usedToday()).isEqualTo(1);
+        assertThat(maps.get(shardName()).getData().get(todayKey("acct-" + "c".repeat(32) + "-deadbeef")))
+            .isEqualTo("{broken-legacy");
+        assertThat(store.repairCorruptedRecords().block()).isEqualTo(1);
+    }
+
+    @Test
+    void damagedQuotaFailClosesForOwnerAndTodayTotalMatchesQuotaNotTruncatedDetail() {
+        String quotaKey = todayKey("q|ip-abc");
+        putMap(shardName(), new HashMap<>(Map.of(
+            todayKey("ip-abc"), "[\"gn-1\"]",
+            todayKey("dedup|ip-abc"), "[\"gn-1\"]",
+            quotaKey, "4",
+            todayKey("ip-other"), "[\"gn-9\"]")));
+        // 明细截断但 q| 保留完整：今日总数与 q 计数口径一致（HALO-328）
+        assertThat(store.todayDrawTotal().block()).isEqualTo(5);
+
+        // 本人额度被改小/空白时明确报错，不回满剩余次数
+        putMap(shardName(), new HashMap<>(Map.of(
+            todayKey("ip-abc"), "[\"gn-1\",\"gn-2\"]",
+            quotaKey, "1")));
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> store.usedToday("ip-abc").block()).isInstanceOf(IllegalStateException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> store.drawnToday("ip-abc").block()).isInstanceOf(IllegalStateException.class);
+
+        putMap(shardName(), new HashMap<>(Map.of(
+            todayKey("ip-abc"), "[\"gn-1\"]",
+            quotaKey, "  ")));
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> store.usedToday("ip-abc").block()).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void newIdentityIsRejectedWhenShardIdentityLimitReached() {
+        store.maxIdentitiesPerShard = 1;
+        putMap(shardName(), Map.of(todayKey("ip-existing"), "[\"gn-1\"]",
+            todayKey("q|ip-existing"), "1"));
+        DrawResult rejected = store.recordDraw("ip-new", "gn-2", "n1", 5, false).block();
+        assertThat(rejected.quotaExhausted()).isTrue();
+        assertThat(store.usedToday("ip-new").block()).isZero();
+        // 老身份仍可继续，额度与去重不被淘汰重置（HALO-118）
+        DrawResult ok = store.recordDraw("ip-existing", "gn-2", "n2", 5, false).block();
+        assertThat(ok.usedToday()).isEqualTo(2);
+    }
+
+    @Test
     void optimisticConflictRetryMergesWithoutLostUpdate() {
         putMap(shardName(), Map.of(todayKey("ip-abc"), "[\"gn-1\"]"));
         AtomicLong conflicts = new AtomicLong(1);
@@ -255,5 +324,10 @@ class CardFlipDrawStoreTest {
         assertThat(result).isNotNull();
         assertThat(result.drawn()).containsExactly("gn-1", "gn-2");
         assertThat(store.drawnToday("ip-abc").block()).containsExactly("gn-1", "gn-2");
+        // 冲突重试后 q/明细/dedup 仍一致，不重复不缺失（HALO-119）
+        assertThat(store.usedToday("ip-abc").block()).isEqualTo(2);
+        assertThat(maps.get(shardName()).getData().get(todayKey("q|ip-abc"))).isEqualTo("2");
+        assertThat(maps.get(shardName()).getData().get(todayKey("dedup|ip-abc")))
+            .contains("\"gn-1\"", "\"gn-2\"");
     }
 }
