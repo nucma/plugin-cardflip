@@ -4,13 +4,12 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.time.Duration;
-import java.time.Instant;
-import java.time.LocalDateTime;
-import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -30,14 +29,17 @@ import org.springframework.web.reactive.function.server.RouterFunction;
 import org.springframework.web.reactive.function.server.RouterFunctions;
 import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 import static run.halo.app.extension.index.query.Queries.equal;
 
 import run.halo.app.extension.AbstractExtension;
+import run.halo.app.extension.ConfigMap;
 import run.halo.app.extension.Extension;
 import run.halo.app.extension.GVK;
 import run.halo.app.extension.ListOptions;
+import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
 import run.halo.app.extension.Watcher;
 
@@ -61,10 +63,16 @@ public class CardFlipRouter implements RouterFunction<ServerResponse>, AutoClose
     private static final String PREFIX = "/cardflip";
     private static final String BASE_DIR = "static/cardflip/";
     private static final String BASE_TAG = "<base href=\"/cardflip/\">";
-    /** 报名回执防伪码口径与 PluginGoodnight 的 SignupReceiptMailService 一致，作为 my-card 所有权凭证。 */
-    private static final ZoneId ZONE_SHANGHAI = ZoneId.of("Asia/Shanghai");
-    private static final DateTimeFormatter STAMP_FMT = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
-    private static final String CIPHER = "QWERTYUIOP";
+    /**
+     * 回执随机凭证：明文仅在回执同源发放时返回一次，服务端只存 SHA-256 哈希。
+     * 优先读取 Signup 注解（与回执同源写入），否则读本插件独立 ConfigMap；
+     * 不再从报名时间戳推导，知道报名时间也无法算出凭证（HALO-322）。
+     */
+    static final String RECEIPT_HASH_ANNOTATION = "goodnight.plugin.halo.run/receipt-code-hash";
+    static final String RECEIPT_CODE_CM = "cardflip-receipt-codes";
+    private static final String RECEIPT_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    private static final int RECEIPT_CODE_LEN = 16;
+    private static final SecureRandom RECEIPT_RANDOM = new SecureRandom();
 
     private static final Map<String, MediaType> MEDIA_TYPES = Map.ofEntries(
         Map.entry("html", MediaType.TEXT_HTML),
@@ -95,6 +103,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse>, AutoClose
     private volatile SignupCache signupCache;
     private volatile LetterCountCache letterCountCache;
     private final Map<String, CachedAsset> assetCache = new LinkedHashMap<>(16, 0.75f, true);
+    private final Map<String, Object> assetLocks = new ConcurrentHashMap<>();
     private int assetCacheBytes;
     /** 总字节上限（可测注入点，默认 16MB）。 */
     int assetCacheTotalLimit = MAX_ASSET_CACHE_TOTAL_BYTES;
@@ -118,12 +127,27 @@ public class CardFlipRouter implements RouterFunction<ServerResponse>, AutoClose
     private record CachedAsset(byte[] bytes, String etag) {
     }
 
-    private static final class RateWindow {
-        private final long start = System.currentTimeMillis();
+    /** 固定窗口限流：窗口到期时重置起点与计数，避免运行 60 秒后只清零计数导致限流永久失效（HALO-326）。 */
+    static final class RateWindow {
+        private static final long WINDOW_MS = 60_000L;
+        private long start;
         private int count;
 
+        RateWindow() {
+            this(System.currentTimeMillis());
+        }
+
+        RateWindow(long start) {
+            this.start = start;
+        }
+
         synchronized boolean tryAcquire(int limit) {
-            if (System.currentTimeMillis() - start >= 60_000L) {
+            return tryAcquire(limit, System.currentTimeMillis());
+        }
+
+        synchronized boolean tryAcquire(int limit, long now) {
+            if (now - start >= WINDOW_MS) {
+                start = now;
                 count = 0;
             }
             if (count >= limit) {
@@ -131,6 +155,10 @@ public class CardFlipRouter implements RouterFunction<ServerResponse>, AutoClose
             }
             count++;
             return true;
+        }
+
+        synchronized boolean isExpired(long now) {
+            return now - start >= WINDOW_MS;
         }
     }
 
@@ -169,6 +197,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse>, AutoClose
             assetCache.clear();
             assetCacheBytes = 0;
         }
+        assetLocks.clear();
         rateWindows.clear();
     }
 
@@ -319,30 +348,37 @@ public class CardFlipRouter implements RouterFunction<ServerResponse>, AutoClose
         return target.startsWith(base) && !target.equals(base);
     }
 
+    /** 按资源路径单飞加载并缓存，避免并发重复读盘与总字节重复计数（HALO-242）。 */
     private CachedAsset loadAsset(String classpathLocation) throws java.io.IOException {
-        CachedAsset cached;
-        synchronized (assetCache) {
-            cached = assetCache.get(classpathLocation);
-        }
-        if (cached != null) {
-            return cached;
-        }
-        byte[] bytes;
-        if (MediaType.TEXT_HTML.equals(mediaTypeOf(classpathLocation.substring(classpathLocation.lastIndexOf('/') + 1)))) {
-            bytes = readText(classpathLocation).getBytes(StandardCharsets.UTF_8);
-        } else {
-            bytes = readBytes(classpathLocation);
-        }
-        String etag = "\"" + shortHash(new String(bytes, StandardCharsets.ISO_8859_1)) + "\"";
-        var asset = new CachedAsset(bytes, etag);
-        if (bytes.length <= MAX_ASSET_CACHE_BYTES) {
+        synchronized (assetLocks.computeIfAbsent(classpathLocation, ignored -> new Object())) {
+            CachedAsset cached;
             synchronized (assetCache) {
-                assetCache.put(classpathLocation, asset);
-                assetCacheBytes += bytes.length;
-                evictAssetCache();
+                cached = assetCache.get(classpathLocation);
             }
+            if (cached != null) {
+                return cached;
+            }
+            byte[] bytes;
+            if (MediaType.TEXT_HTML.equals(mediaTypeOf(
+                classpathLocation.substring(classpathLocation.lastIndexOf('/') + 1)))) {
+                bytes = readText(classpathLocation).getBytes(StandardCharsets.UTF_8);
+            } else {
+                bytes = readBytes(classpathLocation);
+            }
+            String etag = "\"" + shortHash(new String(bytes, StandardCharsets.ISO_8859_1)) + "\"";
+            var asset = new CachedAsset(bytes, etag);
+            if (bytes.length <= MAX_ASSET_CACHE_BYTES) {
+                synchronized (assetCache) {
+                    CachedAsset previous = assetCache.put(classpathLocation, asset);
+                    if (previous != null) {
+                        assetCacheBytes -= previous.bytes().length;
+                    }
+                    assetCacheBytes += bytes.length;
+                    evictAssetCache();
+                }
+            }
+            return asset;
         }
-        return asset;
     }
 
     /** 按 LRU 淘汰，保证条目数、单文件与总字节缓存均有上界（HALO-242）。 */
@@ -460,6 +496,10 @@ public class CardFlipRouter implements RouterFunction<ServerResponse>, AutoClose
                 if (cardId.isEmpty()) {
                     return jsonResponse(reject("invalid_card", "卡片不存在"));
                 }
+                // 无幂等键的重试会重复计数，统一拒绝（HALO-119）
+                if (nonce.isEmpty() || nonce.length() > 128) {
+                    return jsonResponse(reject("missing_nonce", "请求缺少有效幂等键，请刷新后重试"));
+                }
                 return Mono.zip(setting.get(), publicCardIds())
                     .flatMap(tuple -> {
                         var cfg = tuple.getT1();
@@ -522,8 +562,9 @@ public class CardFlipRouter implements RouterFunction<ServerResponse>, AutoClose
 
     /**
      * POST 按邮箱查本人卡（经 {@code /apis/api.plugin.halo.run/v1alpha1/plugins/PluginCardFlip/my-card}）。
-     * 邮箱与回执防伪码走请求体，不进访问日志；按 IP、邮箱双重限流，且必须提供报名回执中的
-     * receiptCode（与报名邮件/网页小票防伪码同源）证明邮箱所有权；响应不暴露报名实体 UUID。
+     * 邮箱与回执凭证走请求体，不进访问日志；按 IP、邮箱双重限流，且必须提供发回执时同源发放的
+     * 随机 receiptCode（服务端仅保存其 SHA-256 哈希）证明邮箱所有权；本人卡免同意/SENT 过滤，
+     * 响应不暴露报名实体 UUID（HALO-122 / HALO-322）。
      */
     Mono<ServerResponse> myCard(ServerRequest request) {
         var ip = ClientIpUtils.of(request);
@@ -538,76 +579,158 @@ public class CardFlipRouter implements RouterFunction<ServerResponse>, AutoClose
                 var codeRaw = body.get("receiptCode");
                 var receiptCode = codeRaw == null ? "" : codeRaw.toString().trim();
                 if (email.isEmpty() || email.length() > 254 || !email.contains("@")
-                    || receiptCode.isEmpty() || receiptCode.length() > 32) {
+                    || receiptCode.isEmpty() || receiptCode.length() > 64) {
                     return jsonResponse(Map.of("found", false));
                 }
                 if (!rateAllowed("my-card-mail:" + shortHash(email.toLowerCase(Locale.ROOT)), 5)) {
                     return jsonResponse(Map.of("found", false, "error", "rate_limited"));
                 }
-                // 按 spec.email 索引精确查询，不触发全量 Signup 扫描；同意过滤与凭证校验在组装时统一生效。
+                // 按 spec.email 索引精确查询，不触发全量 Signup 扫描
                 var options = ListOptions.builder()
                     .andQuery(equal("spec.email", email.toLowerCase(Locale.ROOT)))
                     .build();
                 return client.listAll(SignupView.class, options, Sort.unsorted())
                     .collectList()
                     .defaultIfEmpty(List.of())
-                    .map(found -> {
-                        var rows = buildExchangeCards(found, true);
-                        Map<String, Object> matched = null;
-                        for (var signup : found) {
+                    .flatMap(found -> Flux.fromIterable(found)
+                        .concatMap(signup -> {
                             var spec = signup.getSpec();
                             if (spec == null || spec.getEmail() == null
-                                || !email.equalsIgnoreCase(spec.getEmail().trim())
-                                || !hasValidReceiptCode(signup, receiptCode)) {
-                                continue;
+                                || !email.equalsIgnoreCase(spec.getEmail().trim())) {
+                                return Mono.empty();
                             }
-                            var name = signup.getMetadata().getName() == null ? "" : signup.getMetadata().getName();
-                            for (var row : rows) {
-                                if (name.equals(row.get("code"))) {
-                                    matched = new LinkedHashMap<>(row);
-                                    matched.remove("code");
-                                    matched.remove("source");
-                                    break;
-                                }
-                            }
-                            if (matched != null) {
-                                break;
-                            }
-                        }
-                        var resp = new LinkedHashMap<String, Object>();
-                        resp.put("found", matched != null);
-                        if (matched != null) {
-                            resp.put("card", matched);
-                        }
-                        return resp;
-                    })
+                            return hasValidReceiptCode(signup, receiptCode)
+                                .filter(Boolean::booleanValue)
+                                .map(ignored -> buildOwnCard(signup));
+                        })
+                        .next()
+                        .map(card -> {
+                            Map<String, Object> resp = new LinkedHashMap<>();
+                            resp.put("found", true);
+                            resp.put("card", card);
+                            return resp;
+                        })
+                        .defaultIfEmpty(Map.<String, Object>of("found", false)))
                     .flatMap(this::jsonResponse)
                     .onErrorResume(e -> jsonResponse(Map.of("found", false)));
             });
     }
 
-    /** 报名回执防伪码：14 位时间戳逐位替换为 QWERTYUIOP，仅凭邮箱无法查他人卡。 */
-    static String receiptCodeOf(Instant createdAt) {
-        if (createdAt == null) {
-            return "";
-        }
-        String digits = STAMP_FMT.format(LocalDateTime.ofInstant(createdAt, ZONE_SHANGHAI));
-        var out = new StringBuilder(digits.length());
-        for (int i = 0; i < digits.length(); i++) {
-            char c = digits.charAt(i);
-            out.append(c >= '0' && c <= '9' ? CIPHER.charAt(c - '0') : c);
+    /** 生成随机回执凭证并把 SHA-256 哈希落盘；明文仅返回一次，供回执邮件/网页小票同源发放。 */
+    public Mono<String> issueReceiptCode(String signupName, String email) {
+        String code = randomReceiptCode();
+        return upsertReceiptHash(receiptKeyOf(signupName, email), sha256Hex(code), 0)
+            .thenReturn(code);
+    }
+
+    static String randomReceiptCode() {
+        byte[] bytes = new byte[RECEIPT_CODE_LEN];
+        RECEIPT_RANDOM.nextBytes(bytes);
+        var out = new StringBuilder(RECEIPT_CODE_LEN);
+        for (byte b : bytes) {
+            out.append(RECEIPT_ALPHABET.charAt((b & 0xff) % RECEIPT_ALPHABET.length()));
         }
         return out.toString();
     }
 
-    private boolean hasValidReceiptCode(SignupView signup, String candidate) {
-        var meta = signup.getMetadata();
-        if (meta == null || meta.getCreationTimestamp() == null) {
-            return false;
+    static String sha256Hex(String input) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                .digest(input.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            throw new IllegalStateException("SHA-256 不可用", e);
         }
-        String expected = receiptCodeOf(meta.getCreationTimestamp());
-        return !expected.isEmpty() && MessageDigest.isEqual(
-            expected.getBytes(StandardCharsets.UTF_8), candidate.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String receiptKeyOf(String signupName, String email) {
+        return shortHash((signupName == null ? "" : signupName) + "|"
+            + (email == null ? "" : email.trim().toLowerCase(Locale.ROOT)));
+    }
+
+    private Mono<ConfigMap> upsertReceiptHash(String key, String hash, int attempt) {
+        var fetch = client.fetch(ConfigMap.class, RECEIPT_CODE_CM);
+        Mono<ConfigMap> existing = fetch == null ? Mono.empty() : fetch;
+        return existing.defaultIfEmpty(receiptCodeCm())
+            .flatMap(cm -> {
+                Map<String, String> data = cm.getData() == null ? new HashMap<>() : new HashMap<>(cm.getData());
+                data.put(key, hash);
+                cm.setData(data);
+                boolean isNew = cm.getMetadata() == null || cm.getMetadata().getName() == null
+                    || cm.getMetadata().getVersion() == null;
+                if (isNew) {
+                    cm.setMetadata(receiptCodeMetadata());
+                }
+                return isNew ? client.create(cm) : client.update(cm);
+            })
+            .onErrorResume(e -> CardFlipStatsStore.isOptimisticConflict(e) && attempt < 5
+                ? upsertReceiptHash(key, hash, attempt + 1) : Mono.error(e));
+    }
+
+    private static ConfigMap receiptCodeCm() {
+        var cm = new ConfigMap();
+        cm.setMetadata(receiptCodeMetadata());
+        cm.setData(new HashMap<>());
+        return cm;
+    }
+
+    private static Metadata receiptCodeMetadata() {
+        var meta = new Metadata();
+        meta.setName(RECEIPT_CODE_CM);
+        return meta;
+    }
+
+    /** 优先取 Signup 注解中的凭证哈希，其次取本插件 ConfigMap；无存储哈希一律拒绝。 */
+    private Mono<String> storedReceiptHash(SignupView signup) {
+        var meta = signup.getMetadata();
+        if (meta == null) {
+            return Mono.empty();
+        }
+        String annotated = meta.getAnnotations() == null
+            ? null : meta.getAnnotations().get(RECEIPT_HASH_ANNOTATION);
+        if (annotated != null && !annotated.isBlank()) {
+            return Mono.just(annotated.trim().toLowerCase(Locale.ROOT));
+        }
+        var spec = signup.getSpec();
+        String email = spec == null || spec.getEmail() == null ? "" : spec.getEmail();
+        String key = receiptKeyOf(meta.getName(), email);
+        var fetch = client.fetch(ConfigMap.class, RECEIPT_CODE_CM);
+        if (fetch == null) {
+            return Mono.empty();
+        }
+        return fetch.map(cm -> cm.getData() == null ? null : cm.getData().get(key))
+            .map(v -> v == null || v.isBlank() ? "" : v.trim().toLowerCase(Locale.ROOT))
+            .filter(v -> !v.isEmpty());
+    }
+
+    private Mono<Boolean> hasValidReceiptCode(SignupView signup, String candidate) {
+        if (candidate == null || candidate.isBlank()) {
+            return Mono.just(false);
+        }
+        return storedReceiptHash(signup)
+            .map(expected -> expected.length() == 64 && MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.UTF_8),
+                sha256Hex(candidate).getBytes(StandardCharsets.UTF_8)))
+            .defaultIfEmpty(false);
+    }
+
+    /** 本人卡不受公开卡池的 SENT 与 exchangeSelected 过滤影响，但仍不输出报名 UUID。 */
+    private Map<String, Object> buildOwnCard(SignupView signup) {
+        var spec = signup.getSpec();
+        String entityName = signup.getMetadata() == null || signup.getMetadata().getName() == null
+            ? "" : signup.getMetadata().getName();
+        var row = new LinkedHashMap<String, Object>();
+        row.put("id", "gn-exchange-" + shortHash(entityName));
+        row.put("kind", "exchange");
+        row.put("night", 1);
+        row.put("no", 1);
+        row.put("title", "");
+        row.put("body", spec.getWish() == null ? "" : spec.getWish().trim());
+        row.put("signer", spec.getNickname() == null || spec.getNickname().isBlank()
+            ? "匿名同学" : spec.getNickname().trim());
+        row.put("wall", spec.getWall() == null ? "" : spec.getWall().trim());
+        row.put("school", spec.getSchool() == null ? "" : spec.getSchool().trim());
+        row.put("rarity", "common");
+        return row;
     }
 
     private Map<String, Object> reject(String reason, String message) {
@@ -623,14 +746,18 @@ public class CardFlipRouter implements RouterFunction<ServerResponse>, AutoClose
     }
 
     private boolean rateAllowed(String key, int limit) {
-        purgeExpiredRateWindows();
-        return rateWindows.computeIfAbsent(key, ignored -> new RateWindow()).tryAcquire(limit);
+        return rateAllowed(key, limit, System.currentTimeMillis());
     }
 
-    private void purgeExpiredRateWindows() {
+    /** 可注入时间的限流入口，供单测验证窗口滑动重置（HALO-326）。 */
+    boolean rateAllowed(String key, int limit, long now) {
+        purgeExpiredRateWindows(now);
+        return rateWindows.computeIfAbsent(key, ignored -> new RateWindow(now)).tryAcquire(limit, now);
+    }
+
+    private void purgeExpiredRateWindows(long now) {
         if (rateWindows.size() > 1024) {
-            long now = System.currentTimeMillis();
-            rateWindows.entrySet().removeIf(e -> now - e.getValue().start >= 60_000L);
+            rateWindows.entrySet().removeIf(e -> e.getValue().isExpired(now));
         }
     }
 
@@ -663,7 +790,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse>, AutoClose
     private Mono<List<String>> publicCardIds() {
         return signups().map(signups -> {
             var ids = new ArrayList<String>();
-            for (var row : buildExchangeCards(signups, false)) {
+            for (var row : buildExchangeCards(signups)) {
                 ids.add(String.valueOf(row.get("id")));
             }
             return ids;
@@ -708,7 +835,7 @@ public class CardFlipRouter implements RouterFunction<ServerResponse>, AutoClose
     }
 
     private Map<String, Object> assemble(long letterCount, List<SignupView> signups) {
-        var cards = buildExchangeCards(signups, false);
+        var cards = buildExchangeCards(signups);
         var body = new LinkedHashMap<String, Object>();
         body.put("source", "PluginGoodnight (read-only)");
         body.put("letterTasks", letterCount);
@@ -722,9 +849,9 @@ public class CardFlipRouter implements RouterFunction<ServerResponse>, AutoClose
      * 把交换晚安报名组装成卡片行：只收录已确认公开（SENT）且报名时明示同意交换（exchangeSelected=true）的记录，
      * 未同意与存量 null 一律排除，绝不按默认同意公开寄语全文/昵称/学校；
      * 按 creationTimestamp / metadata.name 稳定排序，卡 id 由报名实体名 SHA-256 派生；
-     * 默认不输出报名实体 UUID（code/source）；仅 myCard 内部匹配时可临时开启。
+     * 绝不输出报名实体 UUID（code/source）。
      */
-    private List<Map<String, Object>> buildExchangeCards(List<SignupView> signups, boolean includeInternalCode) {
+    private List<Map<String, Object>> buildExchangeCards(List<SignupView> signups) {
         var sorted = new ArrayList<>(signups);
         sorted.sort(Comparator
             .comparing((SignupView s) -> s.getMetadata() == null ? null : s.getMetadata().getCreationTimestamp(),
@@ -759,9 +886,6 @@ public class CardFlipRouter implements RouterFunction<ServerResponse>, AutoClose
             row.put("wall", spec.getWall() == null ? "" : spec.getWall().trim());
             row.put("school", spec.getSchool() == null ? "" : spec.getSchool().trim());
             row.put("rarity", "common");
-            if (includeInternalCode) {
-                row.put("code", entityName);
-            }
             cards.add(row);
         }
         return cards;
